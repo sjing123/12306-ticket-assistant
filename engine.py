@@ -12,6 +12,7 @@ from domain import (
     MODE_BUY, MODE_SALE, MODE_VALIDATE, MODE_WATCH, OUTCOME_AUTH, OUTCOME_ERROR,
     OUTCOME_EXHAUSTED, OUTCOME_ORDERED, OUTCOME_RETRYABLE, OUTCOME_STOPPED,
     OUTCOME_UNCERTAIN, OUTCOME_VALIDATED, RunOutcome, RunnerJob, RuntimePolicy,
+    SUCCESS_STOP_ALL, SUCCESS_STOP_GROUP, SUCCESS_STOP_NONE, SUCCESS_STOP_POLICIES,
 )
 from errors import (
     AuthExpired, BusinessRejected, EndpointUnavailable, OrderDeadlineExceeded,
@@ -37,6 +38,23 @@ from domain import SEAT_CODE
 logger = logging.getLogger("ticket12306.engine")
 
 
+def route_train_text(target) -> str:
+    trains = ",".join(target.trains) if target.trains else "车次按排序"
+    return "%s，%s" % (trains, "/".join(target.seats))
+
+
+def _outcome_status_text(outcome: RunOutcome) -> str:
+    return {
+        OUTCOME_ORDERED: "已下单",
+        OUTCOME_UNCERTAIN: "待核对",
+        OUTCOME_VALIDATED: "验证通过",
+        OUTCOME_STOPPED: "已停止",
+        OUTCOME_AUTH: "登录失效",
+        OUTCOME_EXHAUSTED: "达到上限",
+        OUTCOME_ERROR: "异常",
+    }.get(outcome.kind, outcome.kind)
+
+
 class CommitGate:
     """多账号提交闸门。
 
@@ -45,12 +63,14 @@ class CommitGate:
     任何账号进入确认占座。
     """
 
-    def __init__(self, enabled: bool = True):
+    def __init__(self, enabled: bool = True, max_orders: int = 1):
         self.enabled = bool(enabled)
+        self.max_orders = max(1, int(max_orders))
         self._lock = threading.Lock()
         self._state = "open" if self.enabled else "disabled"
         self._owner: Optional[str] = None
         self._pending_recoveries: set[str] = set()
+        self._ordered = 0
 
     @property
     def status(self) -> str:
@@ -77,7 +97,10 @@ class CommitGate:
         if not self.enabled:
             return True
         with self._lock:
-            if self._state == "open" and not self._pending_recoveries:
+            if (
+                self._state == "open" and not self._pending_recoveries
+                and self._ordered < self.max_orders
+            ):
                 self._state = "committing"
                 self._owner = account
                 return True
@@ -104,8 +127,107 @@ class CommitGate:
             return
         with self._lock:
             if self._state in ("open", "committing", "unknown") and self._owner in (None, account):
-                self._state = "won"
-                self._owner = account
+                self._ordered += 1
+                if self._ordered >= self.max_orders:
+                    self._state = "won"
+                    self._owner = account
+                else:
+                    self._state = "open"
+                    self._owner = None
+
+    @property
+    def ordered_count(self) -> int:
+        with self._lock:
+            return self._ordered
+
+
+class CompositeCommitGate:
+    """把组内闸门与全局订单预算闸门组合成一个闸门接口。"""
+
+    def __init__(self, *gates):
+        self.gates = [gate for gate in gates if gate is not None]
+
+    @property
+    def enabled(self) -> bool:
+        return any(gate.enabled for gate in self.gates)
+
+    @property
+    def status(self) -> str:
+        states = [gate.status for gate in self.gates if gate.enabled]
+        for state in ("unknown", "won", "committing"):
+            if state in states:
+                return state
+        return "open" if states else "disabled"
+
+    def pending_recovery_count(self) -> int:
+        return sum(gate.pending_recovery_count() for gate in self.gates if gate.enabled)
+
+    def add_pending_recovery(self, key: str) -> None:
+        for gate in self.gates:
+            if gate.enabled:
+                gate.add_pending_recovery(key)
+
+    def remove_pending_recovery(self, key: str) -> None:
+        for gate in self.gates:
+            if gate.enabled:
+                gate.remove_pending_recovery(key)
+
+    def acquire(self, account: str) -> bool:
+        acquired = []
+        for gate in self.gates:
+            if not gate.enabled:
+                continue
+            if not gate.acquire(account):
+                for previous in reversed(acquired):
+                    previous.release(account)
+                return False
+            acquired.append(gate)
+        return True
+
+    def release(self, account: str) -> None:
+        for gate in self.gates:
+            gate.release(account)
+
+    def mark_unknown(self, account: str) -> None:
+        for gate in self.gates:
+            gate.mark_unknown(account)
+
+    def mark_ordered(self, account: str) -> None:
+        for gate in self.gates:
+            gate.mark_ordered(account)
+
+
+class JobStopControl:
+    """单账号停止事件 + 组内共享停止事件；set() 仍表示整组停止。"""
+
+    def __init__(self, group_event: threading.Event, job_event: Optional[threading.Event] = None):
+        self._group = group_event
+        self._job = job_event or threading.Event()
+
+    def set(self) -> None:
+        self._group.set()
+
+    def is_set(self) -> bool:
+        return self._group.is_set() or self._job.is_set()
+
+    def wait(self, timeout: Optional[float] = None) -> bool:
+        if self.is_set():
+            return True
+        if timeout is None:
+            while not self.is_set():
+                self._job.wait(0.05)
+            return True
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while not self.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            self._job.wait(min(0.05, remaining))
+        return True
+
+    @property
+    def personal_stopped(self) -> bool:
+        return self._job.is_set() and not self._group.is_set()
 
 
 class CriticalTracker:
@@ -141,6 +263,7 @@ class AccountRunner:
         *,
         session_factory: Optional[Callable[[str], RailSession]] = None,
         clock: Optional[ServerClock] = None,
+        on_status: Optional[Callable[[RunnerJob, str, str], None]] = None,
     ):
         self.job = job
         self.policy = policy
@@ -157,6 +280,7 @@ class AccountRunner:
             )
         self.session_factory = session_factory
         self.clock = clock or ServerClock()
+        self.on_status = on_status
         self._sale_epoch: Optional[float] = None
         self._sale_start_logged = False
         self._sale_end_logged = False
@@ -168,11 +292,20 @@ class AccountRunner:
     def _log(self, level: int, message: str, *args) -> None:
         logger.log(level, message, *args, extra={"account": account_prefix(self.account)})
 
+    def _emit_status(self, state: str, detail: str = "") -> None:
+        if self.on_status is None:
+            return
+        try:
+            self.on_status(self.job, state, detail)
+        except Exception:
+            logger.debug("状态回调异常", exc_info=True)
+
     def run(self) -> RunOutcome:
         if self.mode in (MODE_BUY, MODE_VALIDATE, MODE_SALE) and not self.target.passengers:
             self._log(logging.ERROR, "下单任务未配置乘车人，任务未启动")
             self.gate.remove_pending_recovery(self._recovery_key)
             return RunOutcome(OUTCOME_ERROR, message="未配置乘车人")
+        self._emit_status("准备中", "初始化会话")
 
         sess = None
         unresolved = None
@@ -188,6 +321,7 @@ class AccountRunner:
             sess = self.session_factory(self.job.cookie)
             sess.bootstrap()
             if unresolved is not None:
+                self._emit_status("核对订单", "发现待核对记录 #%s" % unresolved.id)
                 return self._recover_unresolved(sess, unresolved)
             if self.mode == MODE_SALE:
                 prepared = self._prepare_sale(sess)
@@ -196,6 +330,7 @@ class AccountRunner:
             return self._poll_loop(sess)
         except AuthExpired as exc:
             self._log(logging.ERROR, "登录态失效：%s；任务已停止，请重新扫码登录", redact_text(exc))
+            self._emit_status("登录失效", "请重新扫码登录")
             if unresolved is not None:
                 self._mark_unknown(unresolved.id, "恢复核对时登录失效")
                 self.gate.mark_unknown(self.account)
@@ -206,6 +341,7 @@ class AccountRunner:
             return RunOutcome(OUTCOME_AUTH, message=str(exc))
         except Exception as exc:
             self._log(logging.ERROR, "任务异常退出：%s: %s", exc.__class__.__name__, redact_text(exc))
+            self._emit_status("异常", "%s: %s" % (exc.__class__.__name__, redact_text(exc)))
             if unresolved is not None:
                 self._mark_unknown(unresolved.id, "恢复核对失败: %s" % exc.__class__.__name__)
                 self.gate.mark_unknown(self.account)
@@ -300,6 +436,7 @@ class AccountRunner:
             delay = None
             if self.gate.enabled and self.gate.status in ("won", "unknown"):
                 break
+            self._emit_status("查询中", "第 %d 次轮询" % attempt)
             try:
                 if not query_url:
                     query_url = discover_query_path(sess)
@@ -324,6 +461,13 @@ class AccountRunner:
                     sort_by=self.target.sort_by,
                 )
                 if not hit:
+                    if (
+                        self.mode == MODE_SALE and self._sale_epoch is not None
+                        and self.clock.now() < self._sale_epoch
+                    ):
+                        self._emit_status("开售待命", "开售前查票中，第 %d 次轮询" % max(1, attempt))
+                    else:
+                        self._emit_status("监控中", "第 %d 次轮询未命中（本页 %d 趟车）" % (attempt, len(tickets)))
                     if attempt == 1 or attempt % 10 == 0:
                         self._log(logging.INFO, "轮询 #%d 未命中（本页 %d 趟车）", attempt, len(tickets))
                     # 开售前待命查询只用于覆盖临界时刻，不消耗 max_retry 次数。
@@ -335,6 +479,14 @@ class AccountRunner:
                     delay = self._poll_delay()
                 else:
                     count = int(hit.get("seats", {}).get(seat, 0) or 0)
+                    self._emit_status(
+                        "命中余票",
+                        "%s %s %s，余票%s"
+                        % (
+                            hit.get("train_code"), hit.get("start_time"), seat,
+                            "有" if count >= 999 else count,
+                        ),
+                    )
                     signature = (hit.get("train_code"), hit.get("start_time"), seat)
                     now = time.monotonic()
                     if signature != last_hit_key or now - last_hit_notice >= self.policy.hit_notice_interval:
@@ -428,6 +580,8 @@ class AccountRunner:
         if self.gate.enabled and self.gate.status in ("won", "unknown"):
             return RunOutcome(OUTCOME_STOPPED, message="其他账号已成功或进入待核对状态")
         if self.stop_event.is_set():
+            if getattr(self.stop_event, "personal_stopped", False):
+                return RunOutcome(OUTCOME_STOPPED, message="已手动停止该账号")
             if self.gate.enabled and self.gate.status == "won":
                 return RunOutcome(OUTCOME_STOPPED, message="其他账号已成功")
             return RunOutcome(OUTCOME_STOPPED, message="已停止")
@@ -451,6 +605,7 @@ class AccountRunner:
         window = max(0.0, float(self.policy.sale_window_seconds))
         sale_text = format_china_time(sale_epoch)
         now = self.clock.now()
+        self._emit_status("开售待命", "等待 %s 开售" % sale_text)
         # 在开售前提前几秒校准服务器时间，避免较早启动后等待数小时产生时钟漂移。
         sync_gate = sale_epoch - lead - 5.0
         if now < sync_gate:
@@ -489,6 +644,7 @@ class AccountRunner:
         if now >= sale_epoch + window:
             self._log(logging.INFO, "开售时间 %s 已过且冲刺窗口已结束，切换常规监控捡漏", sale_text)
             self._sale_end_logged = True
+            self._emit_status("监控中", "开售窗口已结束，继续捡漏")
         elif now >= sale_epoch:
             self._log(
                 logging.INFO,
@@ -496,8 +652,10 @@ class AccountRunner:
                 sale_text, self.policy.sale_interval, window,
             )
             self._sale_start_logged = True
+            self._emit_status("开售冲刺", "正在按开售节奏查票")
         else:
             self._log(logging.INFO, "开售待命中：距 %s 开售 %.1f 秒", sale_text, sale_epoch - now)
+            self._emit_status("开售待命", "距 %s 开售约 %.0f 秒" % (sale_text, max(0.0, sale_epoch - now)))
         return None
 
     def _wait_until(self, target_epoch: float, label: str) -> bool:
@@ -575,6 +733,7 @@ class AccountRunner:
         )
         deadline = time.monotonic() + self.policy.order_deadline
         baseline: Optional[set[str]] = None
+        self._emit_status("准备订单", "获取未完成订单基线")
 
         # 基线要在任何可能产生订单的请求之前获取；获取失败时记录为“基线未知”，
         # 一旦发生不确定结果就只做人工核对，不自动推断订单存在或不存在。
@@ -595,6 +754,7 @@ class AccountRunner:
 
         try:
             self._ensure_deadline(deadline, "提交订单前")
+            self._emit_status("准备订单", "提交订单请求")
             self._log(logging.INFO, "submitOrderRequest")
             submit_request(sess, hit, self.target.train_date,
                            self.target.from_station, self.target.to_station, waitlist=False)
@@ -618,6 +778,7 @@ class AccountRunner:
 
             self._ensure_deadline(deadline, "订单校验前")
             self._log(logging.INFO, "checkOrderInfo")
+            self._emit_status("校验订单", "订单信息与排队人数校验")
             checked = check_order(sess, extra["token"], tstr, ostr)
             extra["isCheckOrderInfo"] = (checked or {}).get("isCheckOrderInfo") or "N"
             self.journal.update(run_id, PHASE_CHECKED)
@@ -662,6 +823,7 @@ class AccountRunner:
 
         critical_held = True
         self.critical.enter()
+        self._emit_status("确认占座", "已取得提交闸门，发送确认请求")
         try:
             # 先落库“确认请求已发出”，再真正发送 confirm；进程在任意时刻崩溃
             # 都会留下 WAIT/CONFIRM 未决记录供下次启动核对。
@@ -698,6 +860,7 @@ class AccountRunner:
             except Exception as exc:
                 self._log(logging.WARNING, "写入等待分配状态失败：%s", redact_text(exc))
             self._log(logging.INFO, "占座请求已受理，等待分配席位")
+            self._emit_status("排队中", "等待系统分配席位")
             try:
                 oid = wait_order(sess, extra["token"], timeout=self.policy.order_wait_timeout)
             except QueueEndedWithoutOrder as exc:
@@ -722,6 +885,7 @@ class AccountRunner:
             ids = (str(oid),)
             self._record_ordered(run_id, list(ids), "")
             self._log(logging.INFO, "下单成功，订单号 %s；请在30分钟内完成支付", ids[0])
+            self._emit_status("已下单", "订单号 %s；请 30 分钟内支付" % ids[0])
             self._notify_order_success(list(ids), reconciled=False)
             return RunOutcome(OUTCOME_ORDERED, order_ids=ids, run_id=run_id)
         finally:
@@ -742,6 +906,7 @@ class AccountRunner:
 
     def _reconcile_inline(self, sess, run_id: int, baseline: Optional[set[str]],
                           reason: str) -> RunOutcome:
+        self._emit_status("核对订单", "查询未完成订单，确认是否已生成订单")
         if baseline is None:
             self._log(
                 logging.ERROR,
@@ -784,11 +949,31 @@ class AccountRunner:
 
     def _notify_order_success(self, order_ids: list[str], *, reconciled: bool) -> None:
         prefix = "核对到已有订单" if reconciled else "已锁定座位"
+        route = "%s→%s %s，%s" % (
+            self.target.from_station, self.target.to_station,
+            self.target.train_date, route_train_text(self.target),
+        )
+        orders_text = ", ".join(order_ids)
         self.notifier.send(
             "12306 %s" % prefix,
-            "账号：%s\n订单号：%s\n\n请在 30 分钟内到 12306 App/网页完成支付。\n不付款请尽快取消订单。"
-            % (self.account, ", ".join(order_ids)),
+            "账号：%s\n行程：%s\n乘车人：%d 位\n订单号：%s\n\n"
+            "请在 30 分钟内到 12306 App/网页完成支付。\n不付款请尽快取消订单。"
+            % (self.account, route, len(self.target.passengers), orders_text),
         )
+        send_after = getattr(self.notifier, "send_after", None)
+        if not reconciled and callable(send_after):
+            for delay, remaining in (
+                (10 * 60, "约 20 分钟"),
+                (20 * 60, "约 10 分钟"),
+                (25 * 60, "约 5 分钟"),
+            ):
+                send_after(
+                    delay,
+                    "12306 付款提醒",
+                    "账号：%s\n行程：%s\n订单号：%s\n付款剩余时间：%s。\n"
+                    "请尽快到 12306 完成支付，不付款请及时取消订单。"
+                    % (self.account, route, orders_text, remaining),
+                )
 
     def _record_ordered(self, run_id: int, order_ids: list[str], reason: str) -> None:
         """订单事实已确认：先更新运行闸门，再尽力落库；落库失败也不退回重试。"""
@@ -817,7 +1002,9 @@ class Competition:
         journal: OrderJournal,
         *,
         stop_on_success: bool = True,
+        global_gate: Optional[CommitGate] = None,
         on_result: Optional[Callable[[RunnerJob, RunOutcome], None]] = None,
+        on_status: Optional[Callable[[RunnerJob, str, str], None]] = None,
         session_factory: Optional[Callable[[str], RailSession]] = None,
     ):
         self.jobs = list(jobs)
@@ -826,11 +1013,17 @@ class Competition:
         self.journal = journal
         self.stop_on_success = bool(stop_on_success)
         self.on_result = on_result
+        self.on_status = on_status
         self.session_factory = session_factory
         self.stop_event = threading.Event()
-        self.gate = CommitGate(self.stop_on_success)
+        self.local_gate = CommitGate(self.stop_on_success)
+        self.gate = (
+            CompositeCommitGate(self.local_gate, global_gate)
+            if global_gate is not None else self.local_gate
+        )
         self.critical = CriticalTracker()
         self._threads: list[threading.Thread] = []
+        self._job_events = {job.job_id: threading.Event() for job in self.jobs}
         self._results: list[RunOutcome] = []
         self._results_lock = threading.Lock()
         self._started = False
@@ -855,10 +1048,14 @@ class Competition:
     def _run_wrapper(self, job: RunnerJob) -> None:
         outcome = RunOutcome(OUTCOME_ERROR, message="任务未产生结果")
         try:
+            stop_control = JobStopControl(
+                self.stop_event, self._job_events.get(job.job_id)
+            )
             runner = AccountRunner(
                 job, self.policy, self.notifier, self.journal, self.gate,
-                self.critical, self.stop_event,
+                self.critical, stop_control,
                 session_factory=self.session_factory,
+                on_status=self._handle_status,
             )
             outcome = runner.run()
         except Exception as exc:
@@ -868,6 +1065,8 @@ class Competition:
             )
             outcome = RunOutcome(OUTCOME_ERROR, message=redact_text(exc))
         finally:
+            self._handle_status(job, _outcome_status_text(outcome), outcome.message)
+            self._notify_outcome(job, outcome)
             with self._results_lock:
                 self._results.append(outcome)
             if self.on_result is not None:
@@ -878,6 +1077,57 @@ class Competition:
 
     def stop(self) -> None:
         self.stop_event.set()
+
+    def stop_job(self, job_id: str) -> bool:
+        event = self._job_events.get(job_id)
+        if event is None:
+            return False
+        event.set()
+        return True
+
+    def _handle_status(self, job: RunnerJob, state: str, detail: str) -> None:
+        if self.on_status is None:
+            return
+        try:
+            self.on_status(job, state, detail)
+        except Exception:
+            logger.exception("状态回调异常", extra={"account": account_prefix(job.account_name)})
+
+    def _notify_outcome(self, job: RunnerJob, outcome: RunOutcome) -> None:
+        send = getattr(self.notifier, "send", None)
+        if not callable(send):
+            return
+        route = "%s→%s %s" % (
+            job.target.from_station, job.target.to_station, job.target.train_date
+        )
+        if outcome.kind == OUTCOME_AUTH:
+            title = "12306 登录态失效"
+            text = "账号：%s\n行程：%s\n登录态已失效，请重新扫码后再运行。\n详情：%s" % (
+                job.account_name, route, redact_text(outcome.message),
+            )
+        elif outcome.kind == OUTCOME_UNCERTAIN:
+            title = "12306 订单待核对"
+            text = (
+                "账号：%s\n行程：%s\n状态记录：#%s\n订单结果不明确，请先到 12306 核对未完成订单，"
+                "再用命令行解除阻断。\n详情：%s"
+                % (job.account_name, route, outcome.run_id, redact_text(outcome.message))
+            )
+        elif outcome.kind == OUTCOME_EXHAUSTED:
+            title = "12306 任务结束"
+            text = "账号：%s\n行程：%s\n达到最大轮询次数，未完成下单。" % (
+                job.account_name, route,
+            )
+        elif outcome.kind == OUTCOME_ERROR:
+            title = "12306 任务异常"
+            text = "账号：%s\n行程：%s\n任务异常结束：%s" % (
+                job.account_name, route, redact_text(outcome.message),
+            )
+        else:
+            return
+        try:
+            send(title, text)
+        except Exception:
+            logger.debug("任务结果通知入队失败", exc_info=True)
 
     def is_alive(self) -> bool:
         return any(thread.is_alive() for thread in self._threads)
@@ -900,3 +1150,167 @@ class Competition:
     def results(self) -> list[RunOutcome]:
         with self._results_lock:
             return list(self._results)
+
+
+def group_jobs_by_target(jobs) -> list[list[RunnerJob]]:
+    """按完整行程分组；同一账号在一个调度器里只能出现一次。"""
+    groups: dict[object, list[RunnerJob]] = {}
+    seen_accounts: set[str] = set()
+    for job in jobs:
+        if job.account_name in seen_accounts:
+            raise ValueError("账号「%s」被重复分配了多个任务；每个账号只能有一个任务" % job.account_name)
+        seen_accounts.add(job.account_name)
+        groups.setdefault(job.target, []).append(job)
+    return list(groups.values())
+
+
+class TaskCoordinator:
+    """多目标调度器：每个行程组独立竞速，组内共享提交闸门，组间互不阻断。"""
+
+    def __init__(
+        self,
+        jobs,
+        policy: RuntimePolicy,
+        notifier,
+        journal: OrderJournal,
+        *,
+        stop_on_success: bool = True,
+        success_policy: Optional[str] = None,
+        max_orders: int = 0,
+        on_result: Optional[Callable[[RunnerJob, RunOutcome], None]] = None,
+        on_status: Optional[Callable[[RunnerJob, str, str], None]] = None,
+        on_complete: Optional[Callable[[list[tuple[RunnerJob, RunOutcome]]], None]] = None,
+        session_factory: Optional[Callable[[str], RailSession]] = None,
+    ):
+        self.jobs = list(jobs)
+        if not self.jobs:
+            raise ValueError("调度器至少需要一个账号任务")
+        self.policy = policy
+        if success_policy is None:
+            success_policy = SUCCESS_STOP_GROUP if stop_on_success else SUCCESS_STOP_NONE
+        if success_policy not in SUCCESS_STOP_POLICIES:
+            raise ValueError("未知成功策略: %s" % success_policy)
+        if isinstance(max_orders, bool) or not isinstance(max_orders, int) or max_orders < 0:
+            raise ValueError("订单上限应为非负整数")
+        self.success_policy = success_policy
+        self.max_orders = int(max_orders)
+        self.stop_on_success = success_policy in (SUCCESS_STOP_GROUP, SUCCESS_STOP_ALL)
+        self.on_result = on_result
+        self.on_status = on_status
+        self.on_complete = on_complete
+        self.notifier = notifier
+        global_limit = 1 if success_policy == SUCCESS_STOP_ALL else (
+            self.max_orders if self.max_orders > 0 else 0
+        )
+        self.global_gate = (
+            CommitGate(True, max_orders=global_limit) if global_limit > 0 else None
+        )
+        self.job_groups = group_jobs_by_target(self.jobs)
+        self._results: list[tuple[RunnerJob, RunOutcome]] = []
+        self._results_lock = threading.Lock()
+        self._completed = threading.Event()
+        self._started = False
+        self._competitions = [
+            Competition(
+                group, policy, notifier, journal,
+                stop_on_success=self.stop_on_success,
+                global_gate=self.global_gate,
+                on_result=self._handle_result,
+                on_status=self._handle_status,
+                session_factory=session_factory,
+            )
+            for group in self.job_groups
+        ]
+
+    @property
+    def target_count(self) -> int:
+        return len(self.job_groups)
+
+    def _handle_status(self, job: RunnerJob, state: str, detail: str) -> None:
+        if self.on_status is None:
+            return
+        try:
+            self.on_status(job, state, detail)
+        except Exception:
+            logger.exception("状态回调异常", extra={"account": account_prefix(job.account_name)})
+
+    def _notify_summary(self, pairs: list[tuple[RunnerJob, RunOutcome]]) -> None:
+        if len(self.jobs) <= 1:
+            return
+        send = getattr(self.notifier, "send", None)
+        if not callable(send):
+            return
+        ordered = sum(1 for _, outcome in pairs if outcome.kind == OUTCOME_ORDERED)
+        uncertain = sum(1 for _, outcome in pairs if outcome.kind == OUTCOME_UNCERTAIN)
+        auth = sum(1 for _, outcome in pairs if outcome.kind == OUTCOME_AUTH)
+        lines = []
+        for job, outcome in pairs:
+            lines.append("%s｜%s→%s %s｜%s" % (
+                job.account_name, job.target.from_station, job.target.to_station,
+                job.target.train_date, _outcome_status_text(outcome),
+            ))
+        text = (
+            "共 %d 个账号：成功下单 %d，待核对 %d，登录失效 %d，其他 %d。\n\n%s"
+            % (len(pairs), ordered, uncertain, auth, len(pairs) - ordered - uncertain - auth,
+               "\n".join(lines))
+        )
+        try:
+            send("12306 任务汇总", text)
+        except Exception:
+            logger.debug("任务汇总通知入队失败", exc_info=True)
+
+    def _handle_result(self, job: RunnerJob, outcome: RunOutcome) -> None:
+        with self._results_lock:
+            self._results.append((job, outcome))
+            complete = len(self._results) >= len(self.jobs)
+            pairs = list(self._results) if complete else None
+        if self.on_result is not None:
+            try:
+                self.on_result(job, outcome)
+            except Exception:
+                logger.exception(
+                    "结果回调异常",
+                    extra={"account": account_prefix(job.account_name)},
+                )
+        if complete:
+            if self.on_complete is not None:
+                try:
+                    self.on_complete(pairs or [])
+                except Exception:
+                    logger.exception("调度完成回调异常")
+            self._notify_summary(pairs or [])
+            self._completed.set()
+
+    def start(self) -> None:
+        if self._started:
+            return
+        self._started = True
+        for competition in self._competitions:
+            competition.start()
+
+    def wait(self, timeout: float | None = None) -> list[RunOutcome]:
+        self._completed.wait(timeout)
+        return [outcome for _, outcome in self.result_pairs()]
+
+    def result_pairs(self) -> list[tuple[RunnerJob, RunOutcome]]:
+        with self._results_lock:
+            return list(self._results)
+
+    def results(self) -> list[RunOutcome]:
+        return [outcome for _, outcome in self.result_pairs()]
+
+    def stop(self) -> None:
+        for competition in self._competitions:
+            competition.stop()
+
+    def stop_job(self, job_id: str) -> bool:
+        for competition in self._competitions:
+            if competition.stop_job(job_id):
+                return True
+        return False
+
+    def is_alive(self) -> bool:
+        return any(competition.is_alive() for competition in self._competitions)
+
+    def in_critical_section(self) -> bool:
+        return any(competition.in_critical_section() for competition in self._competitions)

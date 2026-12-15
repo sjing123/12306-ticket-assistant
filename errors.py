@@ -41,6 +41,29 @@ class AuthExpired(TicketError):
 AuthError = AuthExpired
 
 
+class AccountBindingError(TicketError):
+    """本地账号名不能安全地绑定到当前扫码的 12306 账号。"""
+
+
+class DuplicateAccountError(AccountBindingError):
+    def __init__(self, existing_name: str, requested_name: str):
+        self.existing_name = existing_name
+        self.requested_name = requested_name
+        super().__init__(
+            "该 12306 账号已绑定本地账号「%s」；每个 12306 账号只能绑定一个本地账号，"
+            "请直接刷新「%s」，不要另建「%s」" % (existing_name, existing_name, requested_name)
+        )
+
+
+class AccountSlotMismatchError(AccountBindingError):
+    def __init__(self, account_name: str):
+        self.account_name = account_name
+        super().__init__(
+            "本地账号「%s」已绑定另一个 12306 账号；每个本地账号只能登录一个人，"
+            "不能改绑。请取消后换一个新的本地账号名再扫码" % account_name
+        )
+
+
 class BusinessRejected(TicketError):
     """服务端明确返回业务失败；通常只表示本次提交未成立。"""
 

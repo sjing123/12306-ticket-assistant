@@ -96,6 +96,7 @@ class AsyncNotifier:
         self._sender = sender or (lambda title, text: send_all_sync(self.config, title, text))
         self._queue: queue.Queue = queue.Queue(maxsize=maxsize)
         self._pending: set[tuple[str, str]] = set()
+        self._timers: set[threading.Timer] = set()
         self._lock = threading.Lock()
         self._closed = False
         self._thread = None
@@ -139,12 +140,37 @@ class AsyncNotifier:
             self._pending.add(item)
         return True
 
+    def send_after(self, delay_seconds: float, title: str, text: str) -> bool:
+        """延迟发送提醒；应用退出时取消尚未触发的提醒。"""
+        if self._thread is None:
+            return False
+        timer = None
+
+        def fire():
+            with self._lock:
+                self._timers.discard(timer)
+            self.send(title, text)
+
+        delay = max(0.0, float(delay_seconds))
+        timer = threading.Timer(delay, fire)
+        timer.daemon = True
+        with self._lock:
+            if self._closed:
+                return False
+            self._timers.add(timer)
+        timer.start()
+        return True
+
     def close(self, *, wait: bool = False, timeout: float = 2.0) -> None:
         with self._lock:
             if self._closed:
                 return
             self._closed = True
             thread = self._thread
+            timers = list(self._timers)
+            self._timers.clear()
+        for timer in timers:
+            timer.cancel()
         if thread is None:
             return
         if wait:

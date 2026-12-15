@@ -4,27 +4,36 @@ from __future__ import annotations
 
 import argparse
 import base64
+import logging
 import os
 import sys
 import time
 
 from credentials import (
-    ACCOUNTS_DIR, account_path, list_accounts, safe_account_name,
+    ACCOUNTS_DIR, archive_account, list_accounts, make_account_identity,
+    normalize_account_identity, read_account_identity, safe_account_name,
     save_account_cookie,
+    save_account_identity,
 )
-from errors import AuthExpired, BusinessRejected, TicketError
+from errors import (
+    AccountBindingError, AccountSlotMismatchError, AuthExpired, BusinessRejected,
+    DuplicateAccountError, ProtocolChanged, TicketError,
+)
 from logging_utils import redact_text
 from session import RailSession, read_html, read_json
 from runtime_paths import app_dir
 
 HERE = app_dir()
+logger = logging.getLogger("ticket12306.login_qr")
 PASSPORT = "https://kyfw.12306.cn/passport/web"
 CREATE_URL = PASSPORT + "/create-qr64"
 CHECK_URL = PASSPORT + "/checkqr"
 AUTH_URL = PASSPORT + "/auth/uamtk"
+AUTH_STATIC_URL = PASSPORT + "/auth/uamtk-static"
 CLIENT_URL = "https://kyfw.12306.cn/otn/uamauthclient"
 VERIFY_URL = "https://kyfw.12306.cn/otn/index/initMy12306"
 PASSENGER_API = "https://kyfw.12306.cn/otn/passengers/query"
+ACCOUNT_INFO_API = "https://kyfw.12306.cn/otn/modifyUser/initQueryUserInfoApi"
 
 STATE_WAITING = "waiting"
 STATE_SCANNED = "scanned"
@@ -79,6 +88,99 @@ def verify_cookie(cookie: str):
         return True, names
     finally:
         sess.close()
+
+
+def _fetch_account_identity(sess: RailSession) -> dict:
+    """读取当前已登录 12306 账号的用户 ID，并转换为本地不可逆身份指纹。"""
+    resp = sess.get(ACCOUNT_INFO_API, priority="transaction")
+    body = read_json(resp, "读取登录账号")
+    data = body.get("data")
+    user_dto = data.get("userDTO") if isinstance(data, dict) else None
+    user_id = str((user_dto or {}).get("user_id") or "").strip() if isinstance(user_dto, dict) else ""
+    if not user_id:
+        raise ProtocolChanged("读取登录账号：响应缺少账号唯一标识")
+    return make_account_identity(user_id)
+
+
+def identify_cookie(cookie: str) -> dict | None:
+    """返回已保存 Cookie 对应的账号身份指纹；登录态失效时返回 None。"""
+    if not str(cookie or "").strip():
+        return None
+    sess = RailSession(cookie, background_interval=1.2, transaction_interval=0.5)
+    try:
+        sess.bootstrap()
+        try:
+            return _fetch_account_identity(sess)
+        except AuthExpired:
+            # 旧 Cookie 可能只缺少可刷新的登录票据；先续票据再确认一次。
+            try:
+                resp = sess.post(
+                    AUTH_STATIC_URL, data={"appid": "otn"}, priority="transaction"
+                )
+                body = read_json(resp, "刷新登录票据", require_status=False)
+                newapptk = body.get("newapptk")
+                if str(body.get("result_code")) != "0" or not newapptk:
+                    return None
+                resp2 = sess.post(
+                    CLIENT_URL, data={"tk": newapptk}, priority="transaction"
+                )
+                body2 = read_json(resp2, "确认登录票据", require_status=False)
+                if str(body2.get("result_code")) != "0":
+                    return None
+                return _fetch_account_identity(sess)
+            except AuthExpired:
+                return None
+    finally:
+        sess.close()
+
+
+def resolve_account_identity(name: str, cookie: str) -> dict | None:
+    """为旧版未记录身份的账号补写本地指纹；仅成功的在线会话可确认。"""
+    stored = read_account_identity(name)
+    if stored is not None:
+        return stored
+    identity = identify_cookie(cookie)
+    if identity is not None:
+        save_account_identity(name, identity)
+    return identity
+
+
+def save_logged_in_account(name: str, cookie: str, identity: dict | None) -> str:
+    """按 1:1 关系保存：同一 12306 账号不能占多个本地名，一个本地名也不能改绑。"""
+    target = safe_account_name(name)
+    normalized = normalize_account_identity(identity)
+    if normalized is None:
+        raise AccountBindingError("登录成功但未能确认 12306 账号唯一标识，账号未保存，请重新扫码")
+
+    target_identity = read_account_identity(target)
+    if target_identity is not None and target_identity["account_key"] != normalized["account_key"]:
+        raise AccountSlotMismatchError(target)
+
+    expired_legacy: list[str] = []
+    for existing_name, existing_cookie in list_accounts():
+        if existing_name == target:
+            continue
+        existing_identity = read_account_identity(existing_name)
+        if existing_identity is None:
+            existing_identity = identify_cookie(existing_cookie)
+            if existing_identity is not None:
+                save_account_identity(existing_name, existing_identity)
+            else:
+                expired_legacy.append(existing_name)
+        if existing_identity is not None and existing_identity["account_key"] == normalized["account_key"]:
+            raise DuplicateAccountError(existing_name, target)
+
+    saved_path = save_account_cookie(target, cookie, identity=normalized)
+    # 旧版没有身份指纹且登录态已失效的缓存无法再用于登录，成功保存新会话后归档，
+    # 避免它们以后再次被当成新的“账号2 / 账号3”。归档保留原文件以便恢复。
+    for stale_name in expired_legacy:
+        try:
+            backup = archive_account(stale_name, reason="expired-legacy")
+            if backup:
+                logger.info("已归档登录失效且无身份记录的旧本地账号「%s」到 %s", stale_name, backup)
+        except OSError as exc:
+            logger.warning("归档旧本地账号「%s」失败：%s", stale_name, redact_text(exc))
+    return saved_path
 
 
 class QrLogin:
@@ -136,16 +238,21 @@ class QrLogin:
                 logged = "退出" in html
             except TicketError:
                 logged = False
+        identity = _fetch_account_identity(self.sess) if logged else None
         return {
             "username": str(body2.get("username") or ""),
             "cookie": self.sess.cookie_header(),
             "logged": logged,
+            "identity": identity,
         }
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="12306 扫码登录")
-    parser.add_argument("--name", default="账号1", help="保存名（写入 cache/accounts/<name>.txt）")
+    parser.add_argument(
+        "--name", default="账号1",
+        help="本地账号名（每个 12306 账号只能绑定一个本地账号）",
+    )
     parser.add_argument("--timeout", type=int, default=180)
     args = parser.parse_args()
 
@@ -174,7 +281,7 @@ def main() -> int:
                 last_state = state
             if state == STATE_OK:
                 exchange = qr.exchange()
-                path = save_account_cookie(args.name, exchange["cookie"])
+                path = save_logged_in_account(args.name, exchange["cookie"], exchange.get("identity"))
                 print("登录成功：%s -> %s" % (exchange["username"] or args.name, path))
                 print("校验登录态:", "有效" if exchange["logged"] else "未确认")
                 return 0 if exchange["logged"] else 1

@@ -13,6 +13,23 @@
 #     cookie: ""        # 建议用 login_qr.py / 桌面端扫码，不要把长期 Cookie 提交到版本库
 accounts: []
 
+# 按账号同时抢不同行程（可选）：给每个 target 增加 accounts: ["本地账号名"]。
+# - 使用 accounts 分配时，每个 target 都必须填写 accounts，且每个账号只能出现在一个 target 中。
+# - 不同 target 的账号任务并行运行、互不阻断；同一个 target 被多个账号引用时，这些账号
+#   仍共享“任一账号成功后停止其他账号”的策略。
+# - 省略 accounts 的旧配置保持原有顺序执行方式：逐个 target 运行，每个 target 由全部账号竞速。
+# 示例：
+# targets:
+#   - accounts: ["账号A"]
+#     from_station: "北京南"
+#     to_station: "上海虹桥"
+#     train_date: "2099-01-01"
+#     passengers: ["张三"]
+#   - accounts: ["账号B"]
+#     from_station: "北京西"
+#     to_station: "广州南"
+#     train_date: "2099-01-02"
+#     passengers: ["李四"]
 targets:
   - from_station: "北京南"      # 中文站名，脚本自动转电报码
     to_station: "上海虹桥"
@@ -40,6 +57,8 @@ targets:
 runtime:
   poll_interval: 4.0    # 查询间隔（秒）。低于 3 秒容易被风控
   jitter: 0.8           # 随机抖动比例，0.8 = ±40%
+  success_policy: "group"  # group=同行程内成功停止；all=任一成功停止全部；none=不自动停止
+  max_orders: 0         # 全局最多成功订单数（0=不限）；达到后停止全部账号确认新订单
   transaction_gap: 0.5  # 命中后交易链路各步之间的短节流（与轮询间隔解耦）
   order_deadline: 45.0  # 从下单开始到发出确认占座请求前的预算（秒）
   order_wait_timeout: 120.0

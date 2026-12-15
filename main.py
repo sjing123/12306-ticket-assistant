@@ -13,7 +13,7 @@ from domain import (
     OUTCOME_EXHAUSTED, OUTCOME_ORDERED, OUTCOME_STOPPED, OUTCOME_UNCERTAIN,
     OUTCOME_VALIDATED, RunnerJob,
 )
-from engine import Competition
+from engine import TaskCoordinator
 from errors import ConfigError, TicketError
 from logging_utils import configure_logging, redact_text
 from notify import AsyncNotifier
@@ -54,6 +54,34 @@ def resolve_cli_accounts(config, stored: list[tuple[str, str]], selected=None) -
     if not resolved:
         raise ConfigError("没有可用账号：先扫码登录，或在配置中提供 accounts")
     return resolved
+
+
+def build_assignment_jobs(config, accounts, stations, mode: str, selected=None):
+    """按 targets[].accounts 生成账号任务；每个账号只对应一个行程。"""
+    selected_set = set(selected or [])
+    account_map = {account.name: account for account in accounts}
+    jobs = []
+    assigned_selected: set[str] = set()
+    for index, (target, names) in enumerate(zip(config.targets, config.target_accounts)):
+        resolved_target = resolve_station_codes(target, stations)
+        for name in names:
+            if selected_set and name not in selected_set:
+                continue
+            account = account_map.get(name)
+            if account is None:
+                raise ConfigError(
+                    "targets[%d].accounts 引用了未配置或未登录的账号: %s" % (index, name)
+                )
+            jobs.append(RunnerJob(name, account.cookie, resolved_target, mode))
+            if name in selected_set:
+                assigned_selected.add(name)
+    if not jobs:
+        raise ConfigError("没有匹配到可执行的账号任务")
+    if selected_set:
+        missing = sorted(selected_set - assigned_selected)
+        if missing:
+            raise ConfigError("所选账号未分配到任何 target: %s" % ", ".join(missing))
+    return jobs
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -117,15 +145,31 @@ def main(argv=None) -> int:
         MODE_WATCH if args.dry_run
         else (MODE_VALIDATE if args.no_confirm else (MODE_SALE if args.sale else MODE_BUY))
     )
+    assigned_jobs = None
+    if config.has_account_assignments:
+        try:
+            assigned_jobs = build_assignment_jobs(
+                config, accounts, stations, mode, args.account
+            )
+        except ConfigError as exc:
+            log.error("任务分配无效：%s", redact_text(exc))
+            return 2
     if mode == MODE_SALE:
-        for index, target in enumerate(targets):
+        check_targets = []
+        if assigned_jobs is not None:
+            for job in assigned_jobs:
+                if job.target not in check_targets:
+                    check_targets.append(job.target)
+        else:
+            check_targets = list(targets)
+        for index, target in enumerate(check_targets):
             if not target.sale_time:
-                log.error("targets[%d] 启用了 --sale，但未配置 sale_time（出发站起售时间）" % index)
+                log.error("第 %d 个任务行程启用了 --sale，但未配置 sale_time（出发站起售时间）" % (index + 1))
                 return 2
             try:
                 sale_dt = sale_start_datetime(target)
             except ValueError as exc:
-                log.error("targets[%d] 开售时间配置无效：%s" % (index, redact_text(exc)))
+                log.error("第 %d 个任务行程开售时间配置无效：%s" % (index + 1, redact_text(exc)))
                 return 2
             log.info(
                 "开售模式：%s 起售，出发站开售时间按 %s",
@@ -135,56 +179,113 @@ def main(argv=None) -> int:
     overall = 1
     interrupted = False
     try:
-        for target in targets:
-            jobs = [
-                RunnerJob(account.name, account.cookie, target, mode)
-                for account in accounts
-            ]
-            log.info(
-                "开始任务：%s -> %s %s；账号=%s；模式=%s",
-                target.from_station, target.to_station, target.train_date,
-                ", ".join(account.name for account in accounts), mode,
+        if assigned_jobs is not None:
+            for job in assigned_jobs:
+                log.info(
+                    "任务分配：账号 %s -> %s→%s %s；优先车次=%s；模式=%s",
+                    job.account_name, job.target.from_station, job.target.to_station,
+                    job.target.train_date, ",".join(job.target.trains) or "按排序", mode,
+                )
+            coordinator = TaskCoordinator(
+                assigned_jobs, config.runtime, notifier, journal,
+                success_policy=config.runtime.success_policy,
+                max_orders=config.runtime.max_orders,
             )
-            competition = Competition(
-                jobs, config.runtime, notifier, journal, stop_on_success=True,
-            )
-            competition.start()
+            coordinator.start()
             try:
-                outcomes = competition.wait()
+                outcomes = coordinator.wait()
             except KeyboardInterrupt:
                 interrupted = True
                 log.warning("收到停止信号；确认占座后的等待将继续到订单结果明确")
-                competition.stop()
-                outcomes = competition.wait()
+                coordinator.stop()
+                outcomes = coordinator.wait()
 
             kinds = {outcome.kind for outcome in outcomes}
+            for job, outcome in coordinator.result_pairs():
+                if outcome.kind == OUTCOME_ORDERED:
+                    log.info(
+                        "账号 %s 下单成功：%s → %s %s；订单号=%s",
+                        job.account_name, job.target.from_station, job.target.to_station,
+                        job.target.train_date, ", ".join(outcome.order_ids),
+                    )
+                elif outcome.kind == OUTCOME_UNCERTAIN:
+                    log.error(
+                        "账号 %s 订单结果待核对（状态记录 #%s）：%s",
+                        job.account_name, outcome.run_id, redact_text(outcome.message),
+                    )
+                elif outcome.kind == OUTCOME_AUTH:
+                    log.error("账号 %s 登录态失效，本任务已停止", job.account_name)
+                elif not interrupted and outcome.kind == OUTCOME_EXHAUSTED:
+                    log.warning("账号 %s 达到最大轮询次数，未完成下单", job.account_name)
             if OUTCOME_UNCERTAIN in kinds:
-                for outcome in outcomes:
-                    if outcome.kind == OUTCOME_UNCERTAIN:
-                        log.error(
-                            "订单结果待核对（状态记录 #%s）：%s",
-                            outcome.run_id, redact_text(outcome.message),
-                        )
                 log.error(
-                    "已停止后续目标。请先在12306核对订单，再用 "
+                    "请先在 12306 核对未完成订单，再用 "
                     "main.py --resolve-run ID --outcome no-order|ordered 解除阻断"
                 )
                 overall = 3
-                break
-            if OUTCOME_ORDERED in kinds or OUTCOME_VALIDATED in kinds:
+            elif OUTCOME_ORDERED in kinds or OUTCOME_VALIDATED in kinds:
                 overall = 0
-                break
-            if OUTCOME_AUTH in kinds and all(
+            elif interrupted:
+                overall = 130
+            elif OUTCOME_AUTH in kinds and all(
                 outcome.kind in (OUTCOME_AUTH, OUTCOME_STOPPED) for outcome in outcomes
             ):
                 overall = 1
-                log.error("登录态失效，当前目标已停止")
-                break
-            if not interrupted and OUTCOME_EXHAUSTED in kinds:
-                log.warning("目标达到最大轮询次数，未完成下单")
-            if interrupted:
-                overall = 130
-                break
+            else:
+                overall = 1
+        else:
+            for target in targets:
+                jobs = [
+                    RunnerJob(account.name, account.cookie, target, mode)
+                    for account in accounts
+                ]
+                log.info(
+                    "开始任务：%s -> %s %s；账号=%s；模式=%s",
+                    target.from_station, target.to_station, target.train_date,
+                    ", ".join(account.name for account in accounts), mode,
+                )
+                competition = TaskCoordinator(
+                    jobs, config.runtime, notifier, journal,
+                    success_policy=config.runtime.success_policy,
+                    max_orders=config.runtime.max_orders,
+                )
+                competition.start()
+                try:
+                    outcomes = competition.wait()
+                except KeyboardInterrupt:
+                    interrupted = True
+                    log.warning("收到停止信号；确认占座后的等待将继续到订单结果明确")
+                    competition.stop()
+                    outcomes = competition.wait()
+
+                kinds = {outcome.kind for outcome in outcomes}
+                if OUTCOME_UNCERTAIN in kinds:
+                    for outcome in outcomes:
+                        if outcome.kind == OUTCOME_UNCERTAIN:
+                            log.error(
+                                "订单结果待核对（状态记录 #%s）：%s",
+                                outcome.run_id, redact_text(outcome.message),
+                            )
+                    log.error(
+                        "已停止后续目标。请先在12306核对订单，再用 "
+                        "main.py --resolve-run ID --outcome no-order|ordered 解除阻断"
+                    )
+                    overall = 3
+                    break
+                if OUTCOME_ORDERED in kinds or OUTCOME_VALIDATED in kinds:
+                    overall = 0
+                    break
+                if OUTCOME_AUTH in kinds and all(
+                    outcome.kind in (OUTCOME_AUTH, OUTCOME_STOPPED) for outcome in outcomes
+                ):
+                    overall = 1
+                    log.error("登录态失效，当前目标已停止")
+                    break
+                if not interrupted and OUTCOME_EXHAUSTED in kinds:
+                    log.warning("目标达到最大轮询次数，未完成下单")
+                if interrupted:
+                    overall = 130
+                    break
     finally:
         # 交易已经在状态机内完成；退出前给异步通知一个有界发送窗口。
         notifier.close(wait=True, timeout=5.0)

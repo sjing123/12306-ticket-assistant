@@ -11,7 +11,7 @@ import yaml
 
 from domain import (
     AccountConfig, NotifyConfig, RuntimePolicy, SEAT_CODE, TripTarget,
-    TRAIN_SORT_CODES, TRAIN_TYPE_CODES, VALID_TICKET_CODES,
+    SUCCESS_STOP_POLICIES, TRAIN_SORT_CODES, TRAIN_TYPE_CODES, VALID_TICKET_CODES,
 )
 from errors import ConfigError
 
@@ -22,6 +22,11 @@ class AppConfig:
     targets: tuple[TripTarget, ...]
     runtime: RuntimePolicy
     notify: NotifyConfig = NotifyConfig()
+    target_accounts: tuple[tuple[str, ...], ...] = ()
+
+    @property
+    def has_account_assignments(self) -> bool:
+        return any(self.target_accounts)
 
 
 def _mapping(value, path: str) -> dict:
@@ -98,6 +103,7 @@ def parse_runtime(raw) -> tuple[RuntimePolicy, NotifyConfig]:
         "poll_interval", "jitter", "notify", "transaction_gap",
         "order_deadline", "order_wait_timeout", "max_backoff",
         "sale_interval", "sale_lead_seconds", "sale_window_seconds",
+        "success_policy", "max_orders",
     }
     _check_unknown(raw, allowed, "runtime")
     interval = _number(raw.get("poll_interval", 4.0), "runtime.poll_interval", minimum=3.0, maximum=3600.0)
@@ -109,12 +115,19 @@ def parse_runtime(raw) -> tuple[RuntimePolicy, NotifyConfig]:
     sale_interval = _number(raw.get("sale_interval", 3.0), "runtime.sale_interval", minimum=3.0, maximum=30.0)
     sale_lead = _number(raw.get("sale_lead_seconds", 20.0), "runtime.sale_lead_seconds", minimum=0.0, maximum=600.0)
     sale_window = _number(raw.get("sale_window_seconds", 180.0), "runtime.sale_window_seconds", minimum=10.0, maximum=1800.0)
+    success_policy = _text(raw.get("success_policy", "group"), "runtime.success_policy")
+    if success_policy not in SUCCESS_STOP_POLICIES:
+        raise ConfigError("runtime.success_policy 只允许 group / all / none")
+    max_orders = raw.get("max_orders", 0)
+    if isinstance(max_orders, bool) or not isinstance(max_orders, int) or not (0 <= max_orders <= 999):
+        raise ConfigError("runtime.max_orders 应为 0 到 999 的整数（0 表示不限）")
     notify = parse_notify(raw.get("notify"))
     policy = RuntimePolicy(
         poll_interval=interval, jitter=jitter, transaction_gap=gap,
         order_deadline=deadline, order_wait_timeout=wait, max_backoff=max_backoff,
         sale_interval=sale_interval, sale_lead_seconds=sale_lead,
-        sale_window_seconds=sale_window,
+        sale_window_seconds=sale_window, success_policy=success_policy,
+        max_orders=max_orders,
     )
     return policy, notify
 
@@ -128,6 +141,7 @@ def _parse_target(raw, index: int, today: _dt.date) -> TripTarget:
         "exclude_trains", "train_types", "sort_by",
         "depart_from", "depart_to", "arrive_from", "arrive_to",
         "sale_date", "sale_time", "presale_days",
+        "accounts",
     }
     _check_unknown(raw, allowed, path)
     frm = _text(raw.get("from_station"), path + ".from_station")
@@ -264,9 +278,36 @@ def load_config(path: str, *, today: Optional[_dt.date] = None) -> AppConfig:
     if not isinstance(targets_raw, list) or not targets_raw:
         raise ConfigError("targets 至少需要一个行程")
     today = today or _dt.date.today()
-    targets = tuple(_parse_target(item, i, today) for i, item in enumerate(targets_raw))
+    targets_list: list[TripTarget] = []
+    target_accounts: list[tuple[str, ...]] = []
+    for i, item in enumerate(targets_raw):
+        targets_list.append(_parse_target(item, i, today))
+        if isinstance(item, dict) and "accounts" in item:
+            names = tuple(_string_list(
+                item.get("accounts"), "targets[%d].accounts" % i, allow_empty=False
+            ))
+            if len(set(names)) != len(names):
+                raise ConfigError("targets[%d].accounts 含重复账号" % i)
+            target_accounts.append(names)
+        else:
+            target_accounts.append(())
+    if any(target_accounts):
+        owner: dict[str, int] = {}
+        for i, names in enumerate(target_accounts):
+            if not names:
+                raise ConfigError(
+                    "已使用 targets[].accounts 分配行程时，targets[%d] 也需要填写 accounts" % i
+                )
+            for name in names:
+                if name in owner:
+                    raise ConfigError(
+                        "账号「%s」被重复分配到 targets[%d] 和 targets[%d]；每个账号只能有一个任务"
+                        % (name, owner[name], i)
+                    )
+                owner[name] = i
+    targets = tuple(targets_list)
     runtime, notify = parse_runtime(raw.get("runtime"))
-    return AppConfig(tuple(accounts), targets, runtime, notify)
+    return AppConfig(tuple(accounts), targets, runtime, notify, tuple(target_accounts))
 
 
 def read_notify_config(path: str) -> NotifyConfig:

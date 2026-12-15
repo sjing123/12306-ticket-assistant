@@ -54,6 +54,11 @@ OUTCOME_AUTH = "auth_expired"
 OUTCOME_ERROR = "error"
 OUTCOME_RETRYABLE = "retryable"
 
+SUCCESS_STOP_GROUP = "group"
+SUCCESS_STOP_ALL = "all"
+SUCCESS_STOP_NONE = "none"
+SUCCESS_STOP_POLICIES = (SUCCESS_STOP_GROUP, SUCCESS_STOP_ALL, SUCCESS_STOP_NONE)
+
 
 def mask_name(name: str) -> str:
     """日志里只保留姓氏，避免输出完整乘车人姓名。"""
@@ -161,6 +166,8 @@ class RuntimePolicy:
     sale_interval: float = 3.0
     sale_lead_seconds: float = 20.0
     sale_window_seconds: float = 180.0
+    success_policy: str = SUCCESS_STOP_GROUP
+    max_orders: int = 0
 
 
 @dataclass(frozen=True)

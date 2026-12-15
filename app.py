@@ -17,17 +17,21 @@ import webbrowser
 from dataclasses import replace
 from tkinter import messagebox, scrolledtext, simpledialog, ttk
 
-from credentials import list_accounts, safe_account_name, save_account_cookie
+from credentials import (
+    archive_account, list_accounts, quarantine_duplicate_accounts, safe_account_name,
+)
 from domain import (
-    MODE_BUY, MODE_SALE, MODE_WATCH, OUTCOME_AUTH, OUTCOME_ERROR, OUTCOME_EXHAUSTED,
+    MODE_BUY, MODE_SALE, MODE_VALIDATE, MODE_WATCH, OUTCOME_AUTH, OUTCOME_ERROR, OUTCOME_EXHAUSTED,
     OUTCOME_ORDERED, OUTCOME_STOPPED, OUTCOME_UNCERTAIN, OUTCOME_VALIDATED,
-    SEAT_CHOICES, TICKET_TYPES, TRAIN_SORT_CODES, TRAIN_SORT_LABELS,
+    SEAT_CHOICES, SUCCESS_STOP_ALL, SUCCESS_STOP_GROUP, SUCCESS_STOP_NONE,
+    SUCCESS_STOP_POLICIES, TICKET_TYPES, TRAIN_SORT_CODES, TRAIN_SORT_LABELS,
     TRAIN_TYPE_CODES, TRAIN_TYPE_LABELS, RunnerJob, RuntimePolicy, TripTarget,
 )
-from engine import Competition
-from errors import AuthExpired
+from engine import TaskCoordinator
+from errors import AccountBindingError, AuthExpired
 from login_qr import (
-    QrLogin, STATE_EXPIRED, STATE_OK, STATE_SCANNED, verify_cookie,
+    QrLogin, STATE_EXPIRED, STATE_OK, STATE_SCANNED, resolve_account_identity,
+    save_logged_in_account, verify_cookie,
 )
 from logging_utils import account_prefix, configure_logging, redact_text
 from notify import AsyncNotifier
@@ -68,6 +72,12 @@ TOLERANCE_OPTIONS = (
     ("前后 ±60 分钟", 60),
 )
 TOLERANCE_LABELS = {minutes: label for label, minutes in TOLERANCE_OPTIONS}
+SUCCESS_POLICY_LABELS = {
+    SUCCESS_STOP_GROUP: "同行程内成功停止",
+    SUCCESS_STOP_ALL: "任一成功即停止全部",
+    SUCCESS_STOP_NONE: "不自动停止",
+}
+SUCCESS_POLICY_CODES = {label: code for code, label in SUCCESS_POLICY_LABELS.items()}
 
 
 def _valid_clock(value: str) -> str | None:
@@ -116,11 +126,14 @@ def default_preferences() -> dict:
         "arrive_tolerance": 15,
         "interval": "4",
         "stop_on_success": True,
+        "success_policy": SUCCESS_STOP_GROUP,
+        "max_orders": 0,
         "sale_time": "08:00",
         "presale_days": 15,
         "sale_lead_seconds": 20,
         "sale_window_seconds": 180,
         "sale_interval": 3.0,
+        "account_targets": {},
     }
 
 
@@ -194,6 +207,15 @@ def load_ui_preferences(path: str = PREF_FILE) -> dict:
         pass
     if isinstance(raw.get("stop_on_success"), bool):
         prefs["stop_on_success"] = raw["stop_on_success"]
+    policy = raw.get("success_policy")
+    if policy in SUCCESS_STOP_POLICIES:
+        prefs["success_policy"] = policy
+    elif raw.get("stop_on_success") is False:
+        prefs["success_policy"] = SUCCESS_STOP_NONE
+    prefs["stop_on_success"] = prefs["success_policy"] != SUCCESS_STOP_NONE
+    max_orders = raw.get("max_orders")
+    if isinstance(max_orders, int) and not isinstance(max_orders, bool) and 0 <= max_orders <= 999:
+        prefs["max_orders"] = max_orders
     sale_time = _valid_clock(raw.get("sale_time", ""))
     if sale_time:
         prefs["sale_time"] = sale_time
@@ -210,6 +232,13 @@ def load_ui_preferences(path: str = PREF_FILE) -> dict:
     sale_interval = raw.get("sale_interval")
     if isinstance(sale_interval, (int, float)) and not isinstance(sale_interval, bool) and 3.0 <= sale_interval <= 30.0:
         prefs["sale_interval"] = float(sale_interval)
+    account_targets = raw.get("account_targets")
+    if isinstance(account_targets, dict):
+        prefs["account_targets"] = {
+            str(name): dict(snapshot)
+            for name, snapshot in account_targets.items()
+            if isinstance(name, str) and name and isinstance(snapshot, dict)
+        }
     return prefs
 
 
@@ -235,6 +264,157 @@ def _split_train_codes(text: str) -> list[str]:
         if code and code not in out:
             out.append(code)
     return out
+
+
+def _target_binding_summary(snapshot: dict) -> str:
+    if not isinstance(snapshot, dict):
+        return "行程配置无效"
+    frm = str(snapshot.get("from_station") or "?").strip() or "?"
+    to = str(snapshot.get("to_station") or "?").strip() or "?"
+    date_text = str(snapshot.get("train_date") or "日期未填").strip()
+    parts = ["%s→%s" % (frm, to), date_text]
+    passengers = snapshot.get("selected_passengers")
+    if isinstance(passengers, list) and passengers:
+        parts.append("%d人" % len(passengers))
+    seats = snapshot.get("seats")
+    if isinstance(seats, list) and seats:
+        seat_text = "/".join(str(seat) for seat in seats[:2])
+        if len(seats) > 2:
+            seat_text += "…"
+        parts.append(seat_text)
+    return " ".join(parts)
+
+
+def _build_target(snapshot: dict, stations: dict, mode: str):
+    """从界面或账号绑定快照构建 TripTarget；不直接依赖 Tk 控件。"""
+    if not isinstance(snapshot, dict):
+        raise ValueError("行程配置格式无效")
+    frm = str(snapshot.get("from_station") or "").strip()
+    to = str(snapshot.get("to_station") or "").strip()
+    date_text = str(snapshot.get("train_date") or "").strip()
+    if not frm or not to:
+        raise ValueError("请填写出发站和到达站")
+    try:
+        from_code = code_of(frm, stations)
+        to_code = code_of(to, stations)
+    except KeyError as exc:
+        raise ValueError(str(exc))
+    if from_code == to_code:
+        raise ValueError("出发站与到达站相同")
+    try:
+        travel_date = datetime.datetime.strptime(date_text, "%Y-%m-%d").date()
+    except ValueError:
+        raise ValueError("日期格式应为 YYYY-MM-DD")
+    if travel_date < datetime.date.today():
+        raise ValueError("乘车日期早于今天")
+
+    seats: list[str] = []
+    raw_seats = snapshot.get("seats")
+    if isinstance(raw_seats, list):
+        for seat in raw_seats:
+            if seat in SEAT_CHOICES and seat not in seats:
+                seats.append(seat)
+    if not seats:
+        raise ValueError("请添加至少一个席别，并调整优先级")
+
+    trains = tuple(_split_train_codes(snapshot.get("trains", "")))
+    exclude_trains = tuple(_split_train_codes(snapshot.get("exclude_trains", "")))
+    overlap = sorted(set(trains) & set(exclude_trains))
+    if overlap:
+        raise ValueError("车次同时出现在优先与排除列表：%s" % "、".join(overlap))
+
+    raw_types = snapshot.get("train_types")
+    selected_types = (
+        {item for item in raw_types if isinstance(item, str)}
+        if isinstance(raw_types, list) else set()
+    )
+    train_types = tuple(code for code in TRAIN_TYPE_CODES if code in selected_types)
+    if not train_types:
+        raise ValueError("至少勾选一种车次类型")
+
+    sort_by = snapshot.get("sort_by", "departure_asc")
+    if not isinstance(sort_by, str) or sort_by not in TRAIN_SORT_CODES:
+        sort_label = snapshot.get("sort_label", "")
+        sort_by = SORT_LABEL_TO_CODE.get(sort_label, "departure_asc") if isinstance(sort_label, str) else "departure_asc"
+
+    time_mode = snapshot.get("time_mode", "exact")
+    if time_mode == "exact":
+        def tolerance(key: str, label: str) -> int:
+            value = snapshot.get(key, 15)
+            if isinstance(value, bool) or not isinstance(value, int) or value not in TOLERANCE_LABELS:
+                raise ValueError("%s时间容差设置无效" % label)
+            return value
+
+        if bool(snapshot.get("depart_enabled", True)):
+            depart_from, depart_to = _exact_window(
+                str(snapshot.get("depart_at", "07:00")), tolerance("depart_tolerance", "出发")
+            )
+        else:
+            depart_from, depart_to = "00:00", "23:59"
+        if bool(snapshot.get("arrive_enabled", True)):
+            arrive_from, arrive_to = _exact_window(
+                str(snapshot.get("arrive_at", "08:00")), tolerance("arrive_tolerance", "到达")
+            )
+        else:
+            arrive_from, arrive_to = "00:00", "23:59"
+    elif time_mode == "range":
+        times = {}
+        for key, label in (
+            ("depart_from", "出发时间下限"), ("depart_to", "出发时间上限"),
+            ("arrive_from", "到达时间下限"), ("arrive_to", "到达时间上限"),
+        ):
+            normalized = _valid_clock(snapshot.get(key))
+            if normalized is None:
+                raise ValueError("%s 格式应为 HH:MM（00:00–23:59）" % label)
+            times[key] = normalized
+        if times["depart_from"] > times["depart_to"]:
+            raise ValueError("出发时间下限晚于上限")
+        if times["arrive_from"] > times["arrive_to"]:
+            raise ValueError("到达时间下限晚于上限")
+        depart_from, depart_to = times["depart_from"], times["depart_to"]
+        arrive_from, arrive_to = times["arrive_from"], times["arrive_to"]
+    else:
+        raise ValueError("时间匹配方式无效")
+
+    raw_passengers = snapshot.get("selected_passengers", [])
+    passengers = tuple(dict.fromkeys(
+        str(name).strip() for name in (raw_passengers if isinstance(raw_passengers, list) else [])
+        if str(name).strip()
+    ))
+    labels = snapshot.get("passenger_ticket_labels", {})
+    labels = labels if isinstance(labels, dict) else {}
+    type_codes = {"成人票": "1", "学生票": "3"}
+    passenger_types = []
+    for name in passengers:
+        label = labels.get(name)
+        if label in type_codes:
+            passenger_types.append((name, type_codes[label]))
+    if mode in (MODE_BUY, MODE_SALE, MODE_VALIDATE) and not passengers:
+        raise ValueError("抢票模式必须至少勾选一位乘车人")
+
+    try:
+        interval = float(snapshot.get("interval", "4"))
+    except (TypeError, ValueError):
+        raise ValueError("轮询间隔必须为数字")
+    if not (3.0 <= interval <= 3600.0):
+        raise ValueError("轮询间隔应在 3 到 3600 秒之间")
+    try:
+        presale_days = int(snapshot.get("presale_days", 15) or 15)
+    except (TypeError, ValueError):
+        raise ValueError("提前天数应为整数")
+    target = TripTarget(
+        from_station=frm, to_station=to, from_code=from_code, to_code=to_code,
+        train_date=date_text, trains=trains, seats=tuple(seats),
+        passengers=passengers,
+        ticket_type=None, passenger_ticket_types=tuple(passenger_types),
+        exclude_trains=exclude_trains, train_types=train_types, sort_by=sort_by,
+        depart_from=depart_from, depart_to=depart_to,
+        arrive_from=arrive_from, arrive_to=arrive_to,
+        sale_date=str(snapshot.get("sale_date", "") or "").strip(),
+        sale_time=str(snapshot.get("sale_time", "") or "").strip(),
+        presale_days=presale_days,
+    )
+    return target, interval
 
 
 def _format_wait(seconds: float) -> str:
@@ -366,8 +546,11 @@ class App(tk.Tk):
 
         self.events: "queue.Queue" = queue.Queue()
         self.account_cookies: dict[str, str] = {}
+        self.account_targets: dict[str, dict] = dict(self.prefs.get("account_targets") or {})
         self.account_vars: dict[str, tk.BooleanVar] = {}
         self.account_status: dict[str, str] = {}
+        self.task_rows: dict[str, dict] = {}
+        self.job_by_id: dict[str, RunnerJob] = {}
         self.account_btns: dict[str, ttk.Checkbutton] = {}
         self.contact_vars: dict[str, tk.BooleanVar] = {}
         self.contact_ticket_vars: dict[str, tk.StringVar] = {}
@@ -379,10 +562,11 @@ class App(tk.Tk):
         self._stop_requested = False
         self._close_when_done = False
         self._shutdown_done = False
-        self._competition: Competition | None = None
+        self._competition: TaskCoordinator | None = None
         self._outcomes: list = []
         self._remaining = 0
         self._qr_dialog: QrDialog | None = None
+        self._account_dialog: AccountManagerDialog | None = None
         self._preview_dialog: PreviewDialog | None = None
         self._date_dialog: CalendarDialog | None = None
 
@@ -399,6 +583,9 @@ class App(tk.Tk):
 
         self.accounts = list_accounts()
         self.account_cookies = dict(self.accounts)
+        for name in list(self.account_targets):
+            if name not in self.account_cookies:
+                self.account_targets.pop(name, None)
         self.account_vars = {name: tk.BooleanVar(value=True) for name, _ in self.accounts}
         self.selected_seats = list(self.prefs["seats"])
 
@@ -481,12 +668,15 @@ class App(tk.Tk):
         self.tab_trip = ttk.Frame(self.notebook, style="Card.TFrame", padding=14)
         self.tab_people = ttk.Frame(self.notebook, style="Card.TFrame", padding=14)
         self.tab_log = ttk.Frame(self.notebook, style="Card.TFrame", padding=10)
+        self.tab_tasks = ttk.Frame(self.notebook, style="Card.TFrame", padding=10)
         self.notebook.add(self.tab_trip, text="  ① 行程与选票条件  ")
         self.notebook.add(self.tab_people, text="  ② 席别优先级与乘车人  ")
         self.notebook.add(self.tab_log, text="  ③ 运行日志  ")
+        self.notebook.add(self.tab_tasks, text="  ④ 任务状态  ")
         self._build_trip_tab()
         self._build_people_tab()
         self._build_log_tab()
+        self._build_tasks_tab()
         self._render_accounts()
         self._render_seat_list()
         self._render_contacts([])
@@ -513,9 +703,11 @@ class App(tk.Tk):
         self.qr_btn.pack(side="left")
         self.login_btn = ttk.Button(row, text="检查登录并读取联系人", command=self.check_login)
         self.login_btn.pack(side="left", padx=6)
+        self.manage_btn = ttk.Button(row, text="管理本地账号", command=self.open_account_manager)
+        self.manage_btn.pack(side="left")
         self.login_var = tk.StringVar(value="登录态：未检查")
         ttk.Label(row, textvariable=self.login_var, style="Card.TLabel").pack(side="left", padx=10)
-        ttk.Label(row, text="Cookie 仅存本机，新保存账号由 Windows DPAPI 加密",
+        ttk.Label(row, text="每个 12306 账号仅绑定一个本地账号 · Cookie 本机 DPAPI 加密",
                   style="Muted.TLabel").pack(side="right")
         self.account_inner = ttk.Frame(frame, style="Card.TFrame")
         self.account_inner.pack(fill="x")
@@ -530,8 +722,24 @@ class App(tk.Tk):
         tk.Label(row, text="轮询间隔（秒）", bg=CARD, fg="#1e293b").pack(side="left")
         self.interval_var = tk.StringVar(value=str(self.prefs["interval"]))
         ttk.Spinbox(row, from_=3, to=60, textvariable=self.interval_var, width=6).pack(side="left", padx=(5, 12))
-        self.stop_on_success_var = tk.BooleanVar(value=bool(self.prefs["stop_on_success"]))
-        ttk.Checkbutton(row, text="任一账号成功后停止其他", variable=self.stop_on_success_var).pack(side="left")
+        tk.Label(row, text="成功策略", bg=CARD, fg="#1e293b").pack(side="left")
+        self.success_policy_var = tk.StringVar(
+            value=SUCCESS_POLICY_LABELS.get(
+                self.prefs.get("success_policy", SUCCESS_STOP_GROUP),
+                SUCCESS_POLICY_LABELS[SUCCESS_STOP_GROUP],
+            )
+        )
+        ttk.Combobox(
+            row, textvariable=self.success_policy_var,
+            values=[SUCCESS_POLICY_LABELS[code] for code in SUCCESS_STOP_POLICIES],
+            state="readonly", width=18,
+        ).pack(side="left", padx=(5, 12))
+        tk.Label(row, text="订单上限", bg=CARD, fg="#1e293b").pack(side="left")
+        self.max_orders_var = tk.StringVar(value=str(self.prefs.get("max_orders", 0)))
+        ttk.Spinbox(row, from_=0, to=999, textvariable=self.max_orders_var, width=4).pack(
+            side="left", padx=(5, 2)
+        )
+        tk.Label(row, text="0=不限", bg=CARD, fg=MUTED).pack(side="left", padx=(0, 8))
         self.stop_btn = ttk.Button(row, text="停止", command=self.stop, style="Danger.TButton", state="disabled")
         self.stop_btn.pack(side="right", padx=(6, 0))
         self.buy_btn = ttk.Button(row, text="立即开抢", command=lambda: self.start(MODE_BUY), style="Success.TButton")
@@ -836,6 +1044,45 @@ class App(tk.Tk):
         )
         self.log_box.pack(fill="both", expand=True)
 
+    def _build_tasks_tab(self):
+        ttk.Label(
+            self.tab_tasks, style="Muted.TLabel",
+            text="本次运行各账号的实时状态；可选中一行停止该账号，已停止/成功/待核对等记录会保留供查看。",
+        ).pack(anchor="w", pady=(0, 6))
+        bottom = ttk.Frame(self.tab_tasks, style="Card.TFrame")
+        bottom.pack(side="bottom", fill="x", pady=(8, 0))
+        self.task_summary_var = tk.StringVar(value="尚无运行任务。")
+        ttk.Label(
+            bottom, textvariable=self.task_summary_var, style="Card.TLabel",
+        ).pack(side="left")
+        self.stop_job_btn = ttk.Button(
+            bottom, text="停止所选账号", style="Danger.TButton",
+            command=self.stop_selected_job, state="disabled",
+        )
+        self.stop_job_btn.pack(side="right")
+        holder = ttk.Frame(self.tab_tasks, style="Card.TFrame")
+        holder.pack(fill="both", expand=True)
+        columns = ("account", "route", "date", "target", "status", "detail", "updated")
+        self.task_tree = ttk.Treeview(
+            holder, columns=columns, show="headings", selectmode="browse", height=16,
+        )
+        specs = (
+            ("account", "账号", 110, "w"),
+            ("route", "行程", 180, "w"),
+            ("date", "乘车日期", 95, "center"),
+            ("target", "车次 / 席别", 150, "w"),
+            ("status", "当前状态", 95, "center"),
+            ("detail", "最近信息", 280, "w"),
+            ("updated", "更新时间", 75, "center"),
+        )
+        for key, title, width, anchor in specs:
+            self.task_tree.heading(key, text=title)
+            self.task_tree.column(key, width=width, minwidth=60, anchor=anchor, stretch=(key == "detail"))
+        scrollbar = ttk.Scrollbar(holder, orient="vertical", command=self.task_tree.yview)
+        self.task_tree.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side="right", fill="y")
+        self.task_tree.pack(side="left", fill="both", expand=True)
+
     def _contact_wheel(self, event):
         delta = -1 if event.delta > 0 else 1
         self.contact_canvas.yview_scroll(delta * 3, "units")
@@ -916,8 +1163,14 @@ class App(tk.Tk):
     def refresh_accounts(self):
         self.accounts = list_accounts()
         self.account_cookies = dict(self.accounts)
+        for name in list(self.account_targets):
+            if name not in self.account_cookies:
+                self.account_targets.pop(name, None)
         for name, _ in self.accounts:
             self.account_vars.setdefault(name, tk.BooleanVar(value=True))
+        for name in list(self.account_vars):
+            if name not in self.account_cookies:
+                self.account_vars.pop(name, None)
         for name in list(self.account_status):
             if name not in self.account_cookies:
                 self.account_status.pop(name, None)
@@ -935,11 +1188,40 @@ class App(tk.Tk):
         for name, _ in self.accounts:
             status = self.account_status.get(name, "未检查")
             var = self.account_vars.setdefault(name, tk.BooleanVar(value=True))
+            row = ttk.Frame(self.account_inner, style="Card.TFrame")
+            row.pack(fill="x", pady=2)
             btn = ttk.Checkbutton(
-                self.account_inner, text="%s  [%s]" % (name, status), variable=var
+                row, text="%s  [%s]" % (name, status), variable=var
             )
-            btn.pack(side="left", padx=(0, 12))
+            btn.pack(side="left")
             self.account_btns[name] = btn
+            bound = self.account_targets.get(name)
+            if bound is not None:
+                ttk.Label(
+                    row, text="→ 独立行程：" + _target_binding_summary(bound),
+                    style="Card.TLabel",
+                ).pack(side="left", padx=(12, 0))
+                ttk.Button(
+                    row, text="载入", width=4,
+                    command=lambda account=name: self.load_account_target(account),
+                ).pack(side="right", padx=(3, 0))
+                ttk.Button(
+                    row, text="解除绑定",
+                    command=lambda account=name: self.unbind_account_target(account),
+                ).pack(side="right", padx=(3, 0))
+                ttk.Button(
+                    row, text="重新绑定当前",
+                    command=lambda account=name: self.bind_current_target(account),
+                ).pack(side="right", padx=(3, 0))
+            else:
+                ttk.Label(
+                    row, text="→ 使用主界面行程（未单独绑定）",
+                    style="Muted.TLabel",
+                ).pack(side="left", padx=(12, 0))
+                ttk.Button(
+                    row, text="绑定当前行程",
+                    command=lambda account=name: self.bind_current_target(account),
+                ).pack(side="right")
 
     # ---------------- 事件泵 ----------------
 
@@ -955,6 +1237,8 @@ class App(tk.Tk):
                     self._render_contacts(payload)
                 elif kind == "login_check_done":
                     self._on_login_check_done(payload)
+                elif kind == "task_status":
+                    self._on_task_status(payload)
                 elif kind == "preview_done":
                     self._on_preview_done(payload)
                 elif kind == "job_result":
@@ -983,7 +1267,7 @@ class App(tk.Tk):
             return
         default = "账号%d" % (len(self.accounts) + 1)
         name = simpledialog.askstring(
-            "扫码登录", "给这个账号起个名字（保存到 cache/accounts/）",
+            "扫码登录", "给这个本地账号起个名字\n（每个 12306 账号只能绑定一个本地账号）",
             initialvalue=default, parent=self,
         )
         if not name or not name.strip():
@@ -998,6 +1282,20 @@ class App(tk.Tk):
         self._render_accounts()
         self.log("账号「%s」已保存，开始检查登录态 ..." % name)
         self.check_login()
+
+    def on_accounts_changed(self):
+        self.refresh_accounts()
+        self._update_controls()
+        self._render_accounts()
+
+    def open_account_manager(self):
+        if self._is_busy():
+            messagebox.showinfo("提示", "请先等待当前任务、预览或登录检查结束", parent=self)
+            return
+        if self._account_dialog is not None and self._account_dialog.winfo_exists():
+            self._account_dialog.lift()
+            return
+        self._account_dialog = AccountManagerDialog(self)
 
     def check_login(self):
         if self._is_busy() and not self._checking_login:
@@ -1038,17 +1336,46 @@ class App(tk.Tk):
                     if contact_name not in names_union:
                         names_union.append(contact_name)
                 self.log("登录有效，联系人 %d 人" % len(names), account=name)
+                try:
+                    resolve_account_identity(name, cookie)
+                except Exception as exc:
+                    self.log("暂时无法确认 12306 账号唯一标识：%s" % redact_text(exc), account=name)
             else:
                 self.log("登录态失效，请扫码登录覆盖 Cookie", account=name)
-        self.events.put(("login_check_done", (statuses, names_union, ok, len(accounts))))
+        valid_names = {name for name, status in statuses.items() if status == "有效"}
+        archived = []
+        try:
+            archived = quarantine_duplicate_accounts(valid_names)
+        except Exception as exc:
+            self.log("整理重复本地账号失败：%s" % redact_text(exc))
+        for duplicate_name, kept_name, backup_dir in archived:
+            old_status = statuses.pop(duplicate_name, None)
+            if old_status == "有效":
+                ok = max(0, ok - 1)
+            self.log(
+                "发现同一个 12306 账号被保存了多次：保留「%s」，重复本地账号「%s」已移入备份 %s"
+                % (kept_name, duplicate_name, backup_dir)
+            )
+        self.events.put((
+            "login_check_done",
+            (statuses, names_union, ok, len(statuses), len(archived)),
+        ))
 
     def _on_login_check_done(self, payload):
-        statuses, names_union, ok, total = payload
+        statuses, names_union, ok, total = payload[:4]
+        archived_count = payload[4] if len(payload) > 4 else 0
+        self.refresh_accounts()
         self.account_status.update(statuses)
         self._render_accounts()
         self._render_contacts(names_union)
         self.login_var.set("登录态：%d/%d 个账号有效" % (ok, total))
-        self.state_var.set("登录检查完成，可在「席别优先级与乘车人」中逐人选择票种")
+        if archived_count:
+            self.state_var.set(
+                "登录检查完成；已归档 %d 个重复本地账号，可在「席别优先级与乘车人」中逐人选择票种"
+                % archived_count
+            )
+        else:
+            self.state_var.set("登录检查完成，可在「席别优先级与乘车人」中逐人选择票种")
         self._checking_login = False
         self._update_controls()
         if self._close_when_done and not self._running:
@@ -1057,106 +1384,33 @@ class App(tk.Tk):
     # ---------------- 选票偏好 ----------------
 
     def _collect(self, mode: str):
-        frm = self.from_var.get().strip()
-        to = self.to_var.get().strip()
-        date_text = self.date_var.get().strip()
-        if not frm or not to:
-            raise ValueError("请填写出发站和到达站")
-        try:
-            from_code = code_of(frm, self.stations)
-            to_code = code_of(to, self.stations)
-        except KeyError as exc:
-            raise ValueError(str(exc))
-        if from_code == to_code:
-            raise ValueError("出发站与到达站相同")
-        try:
-            travel_date = datetime.datetime.strptime(date_text, "%Y-%m-%d").date()
-        except ValueError:
-            raise ValueError("日期格式应为 YYYY-MM-DD")
-        if travel_date < datetime.date.today():
-            raise ValueError("乘车日期早于今天")
-        if not self.selected_seats:
-            raise ValueError("请添加至少一个席别，并调整优先级")
-        seats = tuple(self.selected_seats)
-        trains = tuple(_split_train_codes(self.trains_var.get()))
-        exclude_trains = tuple(_split_train_codes(self.exclude_var.get()))
-        overlap = sorted(set(trains) & set(exclude_trains))
-        if overlap:
-            raise ValueError("车次同时出现在优先与排除列表：%s" % "、".join(overlap))
-        train_types = tuple(
-            code for code in TRAIN_TYPE_CODES
-            if self.train_type_vars[code].get()
-        )
-        if not train_types:
-            raise ValueError("至少勾选一种车次类型")
-        sort_by = SORT_LABEL_TO_CODE.get(self.sort_var.get(), "departure_asc")
-        if self.time_mode_var.get() == "exact":
-            if self.depart_enabled_var.get():
-                depart_from, depart_to = _exact_window(
-                    self.depart_at_var.get(), self._tolerance_minutes(self.depart_tolerance_var)
-                )
-            else:
-                depart_from, depart_to = "00:00", "23:59"
-            if self.arrive_enabled_var.get():
-                arrive_from, arrive_to = _exact_window(
-                    self.arrive_at_var.get(), self._tolerance_minutes(self.arrive_tolerance_var)
-                )
-            else:
-                arrive_from, arrive_to = "00:00", "23:59"
-            times = {
-                "depart_from": depart_from, "depart_to": depart_to,
-                "arrive_from": arrive_from, "arrive_to": arrive_to,
-            }
+        return _build_target(self._preference_snapshot(), self.stations, mode)
+
+    def _build_target_for_account(self, name: str, mode: str, base_snapshot=None):
+        bound = self.account_targets.get(name)
+        if bound is not None:
+            snapshot = dict(bound)
+            # 轮询间隔和开售节奏由主界面统一控制，避免同一次运行出现不一致的时钟策略。
+            snapshot["interval"] = self.interval_var.get().strip()
+            snapshot["sale_date"] = str(self.sale_cfg.get("sale_date", "") or "")
+            snapshot["sale_time"] = str(self.sale_cfg.get("sale_time", "") or "")
+            snapshot["presale_days"] = int(self.sale_cfg.get("presale_days", 15) or 15)
         else:
-            times = {}
-            for key, label in (
-                ("depart_from", "出发时间下限"), ("depart_to", "出发时间上限"),
-                ("arrive_from", "到达时间下限"), ("arrive_to", "到达时间上限"),
-            ):
-                raw = getattr(self, key + "_var").get()
-                normalized = _valid_clock(raw)
-                if normalized is None:
-                    raise ValueError("%s 格式应为 HH:MM（00:00–23:59）" % label)
-                times[key] = normalized
-            if times["depart_from"] > times["depart_to"]:
-                raise ValueError("出发时间下限晚于上限")
-            if times["arrive_from"] > times["arrive_to"]:
-                raise ValueError("到达时间下限晚于上限")
+            snapshot = base_snapshot if base_snapshot is not None else self._preference_snapshot()
+        target, _ = _build_target(snapshot, self.stations, mode)
+        return target
 
-        passengers: list[str] = []
-        passenger_types: list[tuple[str, str]] = []
-        type_codes = {"成人票": "1", "学生票": "3"}
-        for name, var in self.contact_vars.items():
-            if not var.get():
-                continue
-            passengers.append(name)
-            label = self.contact_ticket_vars[name].get()
-            if label in type_codes:
-                passenger_types.append((name, type_codes[label]))
-        if mode == MODE_BUY and not passengers:
-            raise ValueError("抢票模式必须至少勾选一位乘车人")
-        try:
-            interval = float(self.interval_var.get())
-        except ValueError:
-            raise ValueError("轮询间隔必须为数字")
-        if not (3.0 <= interval <= 3600.0):
-            raise ValueError("轮询间隔应在 3 到 3600 秒之间")
-        target = TripTarget(
-            from_station=frm, to_station=to, from_code=from_code, to_code=to_code,
-            train_date=date_text, trains=trains, seats=seats,
-            passengers=tuple(passengers),
-            ticket_type=None, passenger_ticket_types=tuple(passenger_types),
-            exclude_trains=exclude_trains, train_types=train_types, sort_by=sort_by,
-            depart_from=times["depart_from"], depart_to=times["depart_to"],
-            arrive_from=times["arrive_from"], arrive_to=times["arrive_to"],
-            sale_date=str(self.sale_cfg.get("sale_date", "") or ""),
-            sale_time=str(self.sale_cfg.get("sale_time", "") or ""),
-            presale_days=int(self.sale_cfg.get("presale_days", 15) or 15),
+    def _preference_snapshot(self, *, include_bindings: bool = True) -> dict:
+        success_policy = SUCCESS_POLICY_CODES.get(
+            self.success_policy_var.get(), SUCCESS_STOP_GROUP
         )
-        return target, interval
-
-    def _preference_snapshot(self) -> dict:
-        return {
+        try:
+            max_orders = int(self.max_orders_var.get())
+            if not (0 <= max_orders <= 999):
+                raise ValueError
+        except (TypeError, ValueError):
+            max_orders = int(self.prefs.get("max_orders", 0) or 0)
+        snapshot = {
             "from_station": self.from_var.get().strip(),
             "to_station": self.to_var.get().strip(),
             "train_date": self.date_var.get().strip(),
@@ -1174,16 +1428,30 @@ class App(tk.Tk):
             "arrive_at": self.arrive_at_var.get().strip(),
             "depart_tolerance": self._tolerance_minutes(self.depart_tolerance_var),
             "arrive_tolerance": self._tolerance_minutes(self.arrive_tolerance_var),
+            "selected_passengers": [
+                name for name, var in self.contact_vars.items() if var.get()
+            ],
+            "passenger_ticket_labels": {
+                name: self.contact_ticket_vars[name].get()
+                for name, var in self.contact_vars.items()
+                if var.get() and name in self.contact_ticket_vars
+            },
             "train_types": [c for c in TRAIN_TYPE_CODES if self.train_type_vars[c].get()],
             "sort_by": SORT_LABEL_TO_CODE.get(self.sort_var.get(), "departure_asc"),
             "interval": self.interval_var.get().strip(),
-            "stop_on_success": bool(self.stop_on_success_var.get()),
+            "stop_on_success": success_policy != SUCCESS_STOP_NONE,
+            "success_policy": success_policy,
+            "max_orders": max_orders,
+            "sale_date": str(self.sale_cfg.get("sale_date", "") or ""),
             "sale_time": self.sale_cfg["sale_time"],
             "presale_days": int(self.sale_cfg["presale_days"]),
             "sale_lead_seconds": float(self.sale_cfg["sale_lead_seconds"]),
             "sale_window_seconds": float(self.sale_cfg["sale_window_seconds"]),
             "sale_interval": float(self.sale_cfg["sale_interval"]),
         }
+        if include_bindings:
+            snapshot["account_targets"] = self.account_targets
+        return snapshot
 
     def _save_preferences(self):
         try:
@@ -1197,6 +1465,139 @@ class App(tk.Tk):
             for name, var in self.account_vars.items()
             if var.get() and name in self.account_cookies
         ]
+
+    def bind_current_target(self, name: str):
+        if self._is_busy():
+            messagebox.showinfo("提示", "请先等待当前任务、预览或登录检查结束", parent=self)
+            return
+        if name not in self.account_cookies:
+            return
+        snapshot = self._preference_snapshot(include_bindings=False)
+        try:
+            _build_target(snapshot, self.stations, MODE_BUY)
+        except ValueError as exc:
+            messagebox.showwarning("当前行程需调整", str(exc), parent=self)
+            return
+        self.account_targets[name] = snapshot
+        self._save_preferences()
+        self._render_accounts()
+        brief = _target_binding_summary(snapshot)
+        self.log("已将当前行程绑定到本地账号「%s」：%s" % (name, brief))
+        self.state_var.set("账号「%s」已绑定独立行程：%s" % (name, brief))
+
+    def unbind_account_target(self, name: str):
+        if self._is_busy():
+            messagebox.showinfo("提示", "请先等待当前任务、预览或登录检查结束", parent=self)
+            return
+        if name not in self.account_targets:
+            return
+        self.account_targets.pop(name, None)
+        self._save_preferences()
+        self._render_accounts()
+        self.log("已解除本地账号「%s」的独立行程绑定，之后跟随主界面行程" % name)
+        self.state_var.set("账号「%s」已改回使用主界面行程" % name)
+
+    def _apply_snapshot_to_ui(self, snapshot: dict) -> list[str]:
+        def set_text(variable, key):
+            value = snapshot.get(key)
+            if isinstance(value, str):
+                variable.set(value.strip())
+
+        set_text(self.from_var, "from_station")
+        set_text(self.to_var, "to_station")
+        set_text(self.date_var, "train_date")
+        set_text(self.trains_var, "trains")
+        set_text(self.exclude_var, "exclude_trains")
+
+        raw_seats = snapshot.get("seats")
+        if isinstance(raw_seats, list):
+            seats = []
+            for seat in raw_seats:
+                if isinstance(seat, str) and seat in SEAT_CHOICES and seat not in seats:
+                    seats.append(seat)
+            if seats:
+                self.selected_seats = seats
+                self._render_seat_list()
+
+        time_mode = snapshot.get("time_mode")
+        if time_mode in ("exact", "range"):
+            self.time_mode_var.set(time_mode)
+        for key, attr in (
+            ("depart_enabled", "depart_enabled_var"),
+            ("arrive_enabled", "arrive_enabled_var"),
+        ):
+            value = snapshot.get(key)
+            if isinstance(value, bool):
+                getattr(self, attr).set(value)
+        for key, attr in (
+            ("depart_at", "depart_at_var"), ("arrive_at", "arrive_at_var"),
+        ):
+            value = _valid_clock(snapshot.get(key))
+            if value:
+                getattr(self, attr).set(value)
+        for key, attr in (
+            ("depart_tolerance", "depart_tolerance_var"),
+            ("arrive_tolerance", "arrive_tolerance_var"),
+        ):
+            minutes = snapshot.get(key)
+            if isinstance(minutes, int) and not isinstance(minutes, bool) and minutes in TOLERANCE_LABELS:
+                getattr(self, attr).set(TOLERANCE_LABELS[minutes])
+        for key, attr in (
+            ("depart_from", "depart_from_var"), ("depart_to", "depart_to_var"),
+            ("arrive_from", "arrive_from_var"), ("arrive_to", "arrive_to_var"),
+        ):
+            value = _valid_clock(snapshot.get(key))
+            if value:
+                getattr(self, attr).set(value)
+
+        raw_types = snapshot.get("train_types")
+        if isinstance(raw_types, list):
+            selected_types = {item for item in raw_types if isinstance(item, str)}
+            if selected_types:
+                for code in TRAIN_TYPE_CODES:
+                    self.train_type_vars[code].set(code in selected_types)
+        sort_by = snapshot.get("sort_by")
+        if sort_by in TRAIN_SORT_LABELS:
+            self.sort_var.set(TRAIN_SORT_LABELS[sort_by])
+
+        raw_passengers = snapshot.get("selected_passengers")
+        selected = {
+            str(item).strip()
+            for item in (raw_passengers if isinstance(raw_passengers, list) else [])
+            if str(item).strip()
+        }
+        labels = snapshot.get("passenger_ticket_labels")
+        labels = labels if isinstance(labels, dict) else {}
+        for passenger, variable in self.contact_vars.items():
+            variable.set(passenger in selected)
+            label = labels.get(passenger)
+            if label in TICKET_OPTIONS and passenger in self.contact_ticket_vars:
+                self.contact_ticket_vars[passenger].set(label)
+        missing = sorted(name for name in selected if name not in self.contact_vars)
+        self._on_time_mode_change()
+        return missing
+
+    def load_account_target(self, name: str):
+        if self._is_busy():
+            messagebox.showinfo("提示", "请先等待当前任务、预览或登录检查结束", parent=self)
+            return
+        snapshot = self.account_targets.get(name)
+        if snapshot is None:
+            return
+        missing = self._apply_snapshot_to_ui(snapshot)
+        brief = _target_binding_summary(snapshot)
+        self.log("已将账号「%s」的绑定行程载入主界面：%s" % (name, brief))
+        if missing:
+            message = (
+                "已载入行程，但以下乘车人尚未出现在当前联系人列表：%s。"
+                "请先点「检查登录并读取联系人」后再确认；直接重新绑定会以当前勾选为准。"
+                % "、".join(missing)
+            )
+            self.log("账号「%s」的绑定行程缺少联系人：%s" % (name, "、".join(missing)))
+            self.state_var.set("已载入行程；部分乘车人尚未加载，请检查登录")
+            messagebox.showwarning("部分乘车人尚未加载", message, parent=self)
+        else:
+            self.state_var.set("已载入账号「%s」的绑定行程；修改后点「重新绑定当前」保存" % name)
 
     def open_date_picker(self):
         if self._is_busy():
@@ -1221,13 +1622,17 @@ class App(tk.Tk):
         if self._sale_dialog is not None:
             self._sale_dialog.lift()
             return
+        chosen = self._chosen_accounts()
+        if not chosen:
+            messagebox.showwarning("没有账号", "至少勾选一个账号用于开售抢票", parent=self)
+            return
+        base_snapshot = self._preference_snapshot()
         try:
-            target, _ = self._collect(MODE_BUY)
+            target = self._build_target_for_account(chosen[0][0], MODE_SALE, base_snapshot)
+            for name, _ in chosen[1:]:
+                self._build_target_for_account(name, MODE_SALE, base_snapshot)
         except ValueError as exc:
             messagebox.showwarning("开售条件需调整", str(exc), parent=self)
-            return
-        if not self._chosen_accounts():
-            messagebox.showwarning("没有账号", "至少勾选一个账号用于开售抢票", parent=self)
             return
         self._save_preferences()
         self._sale_dialog = SaleModeDialog(self, target)
@@ -1252,7 +1657,7 @@ class App(tk.Tk):
         self._update_controls()
         self.state_var.set("正在按当前选票条件查询可选票 ...")
         account, cookie = chosen[0]
-        self.log("使用账号 %s 查询可选票（只查询，不会下单）" % account)
+        self.log("使用账号 %s 按主界面当前行程查询可选票（只查询，不会下单）" % account)
         threading.Thread(
             target=self._preview_worker, args=(account, cookie, target),
             name="ticket-preview", daemon=True,
@@ -1326,6 +1731,13 @@ class App(tk.Tk):
         self._save_preferences()
         self.state_var.set("已应用所选票：%s %s（优先车次与席别已更新）" % (code, seat))
         self.log("已应用所选票：%s %s；点「开始抢票」后优先按此车次席别匹配" % (code, seat))
+        bound = [name for name, _ in self._chosen_accounts() if name in self.account_targets]
+        if bound:
+            self.log(
+                "提示：账号 %s 使用各自绑定的行程，本次应用只更新主界面与未绑定账号；"
+                "需更新绑定账号时请先「载入」其行程，修改后再点「重新绑定当前」"
+                % "、".join(bound)
+            )
 
     # ---------------- 启动与停止任务 ----------------
 
@@ -1336,15 +1748,39 @@ class App(tk.Tk):
         if self._competition is not None and self._competition.is_alive():
             self.log("已有任务在运行，请先停止")
             return
-        try:
-            target, interval = self._collect(mode)
-        except ValueError as exc:
-            messagebox.showwarning("选票条件需调整", str(exc), parent=self)
-            return
         chosen = self._chosen_accounts()
         if not chosen:
             messagebox.showwarning("没有账号", "至少勾选一个账号", parent=self)
             return
+        base_snapshot = self._preference_snapshot()
+        try:
+            interval = float(self.interval_var.get())
+        except (TypeError, ValueError):
+            messagebox.showwarning("选票条件需调整", "轮询间隔必须为数字", parent=self)
+            return
+        if not (3.0 <= interval <= 3600.0):
+            messagebox.showwarning("选票条件需调整", "轮询间隔应在 3 到 3600 秒之间", parent=self)
+            return
+        success_policy = SUCCESS_POLICY_CODES.get(
+            self.success_policy_var.get(), SUCCESS_STOP_GROUP
+        )
+        try:
+            max_orders = int(self.max_orders_var.get())
+            if not (0 <= max_orders <= 999):
+                raise ValueError
+        except (TypeError, ValueError):
+            messagebox.showwarning("成功策略需调整", "订单上限应为 0 到 999 的整数（0 表示不限）", parent=self)
+            return
+        jobs = []
+        for name, cookie in chosen:
+            try:
+                target = self._build_target_for_account(name, mode, base_snapshot)
+            except ValueError as exc:
+                messagebox.showwarning(
+                    "账号行程需调整", "账号「%s」：%s" % (name, exc), parent=self
+                )
+                return
+            jobs.append(RunnerJob(name, cookie, target, mode))
         self._save_preferences()
         policy_overrides = {}
         if mode == MODE_SALE:
@@ -1353,34 +1789,145 @@ class App(tk.Tk):
                 "sale_lead_seconds": float(self.sale_cfg["sale_lead_seconds"]),
                 "sale_window_seconds": float(self.sale_cfg["sale_window_seconds"]),
             }
-        policy = replace(RuntimePolicy(), poll_interval=interval, **policy_overrides)
-        jobs = [RunnerJob(name, cookie, target, mode) for name, cookie in chosen]
+        policy = replace(
+            RuntimePolicy(), poll_interval=interval,
+            success_policy=success_policy, max_orders=max_orders, **policy_overrides,
+        )
         self._outcomes = []
         self._remaining = len(jobs)
         self._stop_requested = False
         self._run_mode = mode
         self._close_when_done = False
-        self._competition = Competition(
+        self._competition = TaskCoordinator(
             jobs, policy, self.notifier, self.journal,
-            stop_on_success=bool(self.stop_on_success_var.get()),
+            success_policy=success_policy, max_orders=max_orders,
             on_result=lambda job, outcome: self.events.put(("job_result", (job, outcome))),
+            on_status=lambda job, state, detail: self.events.put(
+                ("task_status", (job.job_id, state, detail))
+            ),
         )
+        self._reset_task_rows(jobs)
         self._set_running(True)
         label = "监控" if mode == MODE_WATCH else ("开售抢票" if mode == MODE_SALE else "抢票")
-        self.state_var.set("%s运行中：%s → %s" % (label, target.from_station, target.to_station))
+        unique_targets = list(dict.fromkeys(job.target for job in jobs))
+        if len(unique_targets) == 1:
+            only = unique_targets[0]
+            self.state_var.set(
+                "%s运行中：%s → %s" % (label, only.from_station, only.to_station)
+            )
+        else:
+            self.state_var.set(
+                "%s运行中：%d 个账号，%d 个独立行程（按行程分别停止）"
+                % (label, len(jobs), len(unique_targets))
+            )
         self.log(
-            "开始%s：%s -> %s %s；优先车次=%s；排除=%s；席别=%s；时间=%s-%s；乘车人=%d位；账号=%s"
+            "开始%s：%d 个账号，%d 个独立行程；成功策略=%s；订单上限=%s"
             % (
-                label, target.from_station, target.to_station, target.train_date,
-                ",".join(target.trains) or "按排序", ",".join(target.exclude_trains) or "无",
-                ",".join(target.seats), target.depart_from, target.depart_to,
-                len(target.passengers),
-                [name for name, _ in chosen],
+                label, len(jobs), len(unique_targets),
+                SUCCESS_POLICY_LABELS[success_policy],
+                "不限" if max_orders == 0 else "%d单" % max_orders,
             )
         )
+        for job in jobs:
+            target = job.target
+            self.log(
+                "账号「%s」→ %s→%s %s；优先车次=%s；排除=%s；席别=%s；时间=%s-%s；乘车人=%d位"
+                % (
+                    job.account_name, target.from_station, target.to_station, target.train_date,
+                    ",".join(target.trains) or "按排序", ",".join(target.exclude_trains) or "无",
+                    ",".join(target.seats), target.depart_from, target.depart_to,
+                    len(target.passengers),
+                ),
+                account=job.account_name,
+            )
         self._competition.start()
+        try:
+            self.notebook.select(self.tab_tasks)
+        except tk.TclError:
+            pass
         if mode == MODE_SALE:
             self.after(200, self._tick_sale_status)
+
+    def _reset_task_rows(self, jobs):
+        for item in self.task_tree.get_children():
+            self.task_tree.delete(item)
+        self.task_rows = {}
+        self.job_by_id = {}
+        for job in jobs:
+            target = job.target
+            route = "%s→%s" % (target.from_station, target.to_station)
+            trains = ",".join(target.trains) if target.trains else "车次按排序"
+            target_text = "%s / %s" % (trains, "/".join(target.seats))
+            values = (
+                job.account_name, route, target.train_date, target_text,
+                "准备中", "等待启动", "",
+            )
+            iid = job.job_id
+            self.task_tree.insert("", "end", iid=iid, values=values)
+            self.task_rows[iid] = {
+                "status": "准备中", "detail": "等待启动", "job": job,
+            }
+            self.job_by_id[iid] = job
+        self._refresh_task_summary(final=False)
+
+    def _refresh_task_summary(self, *, final: bool):
+        if not hasattr(self, "task_rows"):
+            return
+        counts = {}
+        for row in self.task_rows.values():
+            state = row.get("status") or "未知"
+            counts[state] = counts.get(state, 0) + 1
+        targets = len({job.target for job in self.job_by_id.values()})
+        detail = "；".join("%s %d" % item for item in counts.items())
+        prefix = "本次运行已结束" if final else "本次运行"
+        self.task_summary_var.set(
+            "%s：%d 个账号，%d 个行程%s"
+            % (prefix, len(self.task_rows), targets, ("｜" + detail) if detail else "")
+        )
+
+    def _on_task_status(self, payload):
+        job_id, state, detail = payload
+        row = self.task_rows.get(job_id)
+        if row is None:
+            return
+        row["status"] = str(state)
+        row["detail"] = str(detail or "")
+        current = self.task_tree.item(job_id, "values")
+        if current:
+            values = list(current)
+            while len(values) < 7:
+                values.append("")
+            values[4] = row["status"]
+            values[5] = row["detail"][:180]
+            values[6] = time.strftime("%H:%M:%S")
+            self.task_tree.item(job_id, values=values)
+            self.task_tree.see(job_id)
+        self._refresh_task_summary(final=False)
+
+    def stop_selected_job(self):
+        if not self._running or self._competition is None:
+            return
+        selection = self.task_tree.selection()
+        if not selection:
+            messagebox.showinfo("停止所选账号", "请先在任务状态表中选择一个账号。", parent=self)
+            return
+        job_id = selection[0]
+        row = self.task_rows.get(job_id)
+        if row is None:
+            return
+        terminal = {"已下单", "待核对", "登录失效", "达到上限", "异常", "已停止", "验证通过"}
+        if row.get("status") in terminal:
+            messagebox.showinfo("任务已结束", "该账号任务已经结束，无需再次停止。", parent=self)
+            return
+        if self._competition.stop_job(job_id):
+            self._on_task_status((job_id, "正在停止", "已请求停止该账号"))
+            job = self.job_by_id.get(job_id)
+            if job is not None:
+                self.log(
+                    "已请求停止账号「%s」；已发出的确认占座请求仍会等待结果明确"
+                    % job.account_name,
+                    account=job.account_name,
+                )
 
     def _on_job_result(self, job, outcome):
         self._outcomes.append((job, outcome))
@@ -1422,30 +1969,53 @@ class App(tk.Tk):
     def _finish_run(self):
         stop_requested = self._stop_requested
         outcomes = [outcome for _, outcome in self._outcomes]
-        ordered = [outcome for outcome in outcomes if outcome.kind == OUTCOME_ORDERED]
-        uncertain = [outcome for outcome in outcomes if outcome.kind == OUTCOME_UNCERTAIN]
+        ordered = [
+            (job, outcome) for job, outcome in self._outcomes
+            if outcome.kind == OUTCOME_ORDERED
+        ]
+        uncertain = [
+            (job, outcome) for job, outcome in self._outcomes
+            if outcome.kind == OUTCOME_UNCERTAIN
+        ]
         validated = [outcome for outcome in outcomes if outcome.kind == OUTCOME_VALIDATED]
         errors = [outcome for outcome in outcomes if outcome.kind == OUTCOME_ERROR]
         self._competition = None
         self._run_mode = None
         self._set_running(False)
+        self._refresh_task_summary(final=True)
+        uncertain_details = "\n".join(
+            "账号 %s，记录 #%s：%s" % (job.account_name, outcome.run_id, outcome.message)
+            for job, outcome in uncertain
+        )
         if ordered:
-            lines = [", ".join(outcome.order_ids) for outcome in ordered]
-            self.state_var.set("已锁定座位：%s（30 分钟内支付）" % " / ".join(lines))
+            lines = [
+                "账号 %s：%s" % (job.account_name, ", ".join(outcome.order_ids))
+                for job, outcome in ordered
+            ]
+            if uncertain:
+                self.state_var.set(
+                    "已锁定 %d 个订单（30 分钟内支付）；另有 %d 个订单待核对"
+                    % (len(ordered), len(uncertain))
+                )
+            else:
+                self.state_var.set("已锁定 %d 个订单（30 分钟内支付）" % len(ordered))
+            extra = ""
+            if uncertain:
+                extra = (
+                    "\n\n另有账号订单结果待核对：\n%s\n请先到 12306 核对未完成订单；"
+                    "确认后可用命令行 main.py --resolve-run ID 解除阻断。" % uncertain_details
+                )
             messagebox.showinfo(
                 "抢票成功",
-                "订单号：%s\n\n请在 30 分钟内到 12306 App/网页完成支付。\n不付款请尽快取消订单。"
-                % "\n".join(lines),
+                "%s\n\n请在 30 分钟内到 12306 App/网页完成支付。\n不付款请尽快取消订单。"
+                % "\n".join(lines) + extra,
                 parent=self,
             )
         elif uncertain:
-            details = "\n".join(
-                "记录 #%s：%s" % (outcome.run_id, outcome.message) for outcome in uncertain
-            )
             self.state_var.set("订单结果待核对，已停止自动重试")
             messagebox.showwarning(
                 "订单结果待核对",
-                details + "\n\n请先到 12306 核对未完成订单。确认后可用命令行解除阻断：\n"
+                uncertain_details + "\n\n请先到 12306 核对未完成订单。确认后可用命令行解除阻断：\n"
                 "main.py --resolve-run ID --outcome no-order\n"
                 "或 main.py --resolve-run ID --outcome ordered --order-id 订单号",
                 parent=self,
@@ -1470,8 +2040,8 @@ class App(tk.Tk):
         self._stop_requested = True
         self._competition.stop()
         self._update_controls()
-        self.state_var.set("正在停止；确认占座后的等待会继续到结果明确")
-        self.log("已请求停止；确认占座后的等待会继续到订单结果明确")
+        self.state_var.set("正在停止所有账号任务；确认占座后的等待会继续到结果明确")
+        self.log("已请求停止全部账号任务；确认占座后的等待会继续到订单结果明确")
 
     def _is_busy(self) -> bool:
         return self._running or self._checking_login or self._previewing
@@ -1485,13 +2055,15 @@ class App(tk.Tk):
     def _update_controls(self):
         normal_or_disabled = "disabled" if self._is_busy() else "normal"
         for button in (
-            self.qr_btn, self.login_btn, self.watch_btn, self.buy_btn,
+            self.qr_btn, self.login_btn, self.manage_btn, self.watch_btn, self.buy_btn,
             self.sale_btn, self.preview_btn,
         ):
             button.configure(state=normal_or_disabled)
         self.stop_btn.configure(
             state="normal" if (self._running and not self._stop_requested) else "disabled"
         )
+        if hasattr(self, "stop_job_btn"):
+            self.stop_job_btn.configure(state="normal" if self._running else "disabled")
 
     def _on_close(self):
         if self._competition is not None and self._competition.is_alive():
@@ -1951,6 +2523,71 @@ class CalendarDialog(tk.Toplevel):
         super().destroy()
 
 
+class AccountManagerDialog(tk.Toplevel):
+    """本地账号管理：查看绑定状态，并可移除不再使用的本地缓存。"""
+
+    def __init__(self, app: App):
+        super().__init__(app)
+        self.app = app
+        self.title("管理本地账号")
+        self.resizable(False, False)
+        self.configure(bg=CARD)
+        ttk.Label(
+            self, style="Card.TLabel", wraplength=470, justify="left",
+            text="每个 12306 账号只能绑定一个本地账号，本地账号也只能登录一个人。\n"
+                 "移除只删除本机保存的 Cookie，不会注销 12306 账号，也不会删除订单记录。",
+        ).pack(padx=18, pady=(14, 8), anchor="w")
+        self.rows = ttk.Frame(self, style="Card.TFrame")
+        self.rows.pack(fill="x", padx=16, pady=4)
+        ttk.Button(self, text="关闭", command=self._close).pack(pady=(6, 12))
+        self.protocol("WM_DELETE_WINDOW", self._close)
+        self._render()
+
+    def _render(self):
+        for child in self.rows.winfo_children():
+            child.destroy()
+        accounts = list_accounts()
+        if not accounts:
+            ttk.Label(
+                self.rows, text="本机还没有保存账号。", style="Muted.TLabel",
+            ).pack(pady=8)
+            return
+        for name, _ in accounts:
+            row = ttk.Frame(self.rows, style="Card.TFrame")
+            row.pack(fill="x", pady=3)
+            status = self.app.account_status.get(name, "未检查")
+            ttk.Label(
+                row, text="%s  [%s]" % (name, status), style="Card.TLabel",
+            ).pack(side="left")
+            ttk.Button(
+                row, text="移除", style="Danger.TButton",
+                command=lambda account=name: self._remove(account),
+            ).pack(side="right")
+
+    def _remove(self, name: str):
+        if not messagebox.askyesno(
+            "移除本地账号",
+            "确定移除本地保存的账号「%s」吗？\n\n"
+            "只删除本机 Cookie 缓存，不会注销 12306 账号。" % name,
+            parent=self,
+        ):
+            return
+        try:
+            backup = archive_account(name, reason="manual")
+        except Exception as exc:
+            messagebox.showerror("移除失败", redact_text(exc), parent=self)
+            return
+        self.app.on_accounts_changed()
+        self._render()
+        if backup:
+            self.app.log("已从账号列表移除本地账号「%s」，原缓存已备份到 %s" % (name, backup))
+
+    def _close(self):
+        if self.app._account_dialog is self:
+            self.app._account_dialog = None
+        self.destroy()
+
+
 class QrDialog(tk.Toplevel):
     """二维码窗口：网络与轮询在线程，Tk 控件只由主线程队列事件驱动。"""
 
@@ -1969,7 +2606,10 @@ class QrDialog(tk.Toplevel):
         self.status_var = tk.StringVar(value="正在生成二维码 ...")
         self.img_label = ttk.Label(self, text="", style="Card.TLabel")
         self.img_label.pack(padx=24, pady=14)
-        ttk.Label(self, textvariable=self.status_var, style="Card.TLabel").pack(padx=10)
+        ttk.Label(
+            self, textvariable=self.status_var, style="Card.TLabel",
+            wraplength=440, justify="center",
+        ).pack(padx=10)
         buttons = ttk.Frame(self, style="Card.TFrame")
         buttons.pack(pady=10)
         ttk.Button(buttons, text="刷新二维码", command=self.refresh).pack(side="left", padx=4)
@@ -2025,8 +2665,12 @@ class QrDialog(tk.Toplevel):
                         exchange = qr.exchange()
                         if self._closed or gen != self._gen:
                             return
-                        save_account_cookie(self.name, exchange["cookie"])
+                        save_logged_in_account(
+                            self.name, exchange["cookie"], exchange.get("identity")
+                        )
                         self._events.put(("done", gen, exchange))
+                    except AccountBindingError as exc:
+                        self._events.put(("error", gen, "账号未保存：%s" % redact_text(exc)))
                     except Exception as exc:
                         self._events.put(("error", gen, "登录失败：%s" % redact_text(exc)))
                     return
