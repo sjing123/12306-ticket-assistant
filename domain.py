@@ -1,0 +1,195 @@
+# -*- coding: utf-8 -*-
+"""领域常量与不可变数据模型。"""
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import dataclass, field
+from typing import Optional
+
+SEAT_CODE = {
+    "商务座": "9",
+    "特等座": "P",
+    "一等座": "M",
+    "二等座": "O",
+    "高级软卧": "6",
+    "软卧": "4",
+    "动卧": "F",
+    "硬卧": "3",
+    "软座": "2",
+    "硬座": "1",
+    "无座": "1",
+}
+SEAT_CHOICES = list(SEAT_CODE)
+TICKET_TYPES = {"成人票": "1", "学生票": "3"}
+TICKET_LABELS = {v: k for k, v in TICKET_TYPES.items()}
+VALID_TICKET_CODES = frozenset(TICKET_TYPES.values())
+
+TRAIN_TYPE_LABELS = {
+    "GC": "高铁/城际",
+    "D": "动车",
+    "OTHER": "普速/其他",
+}
+TRAIN_TYPE_CODES = tuple(TRAIN_TYPE_LABELS)
+
+TRAIN_SORT_LABELS = {
+    "departure_asc": "出发时间最早",
+    "departure_desc": "出发时间最晚",
+    "arrival_asc": "到达时间最早",
+    "duration_asc": "历时最短",
+}
+TRAIN_SORT_CODES = tuple(TRAIN_SORT_LABELS)
+
+MODE_WATCH = "watch"
+MODE_BUY = "buy"
+MODE_VALIDATE = "validate"
+MODE_SALE = "sale"
+
+OUTCOME_ORDERED = "ordered"
+OUTCOME_UNCERTAIN = "uncertain"
+OUTCOME_VALIDATED = "validated"
+OUTCOME_STOPPED = "stopped"
+OUTCOME_EXHAUSTED = "exhausted"
+OUTCOME_AUTH = "auth_expired"
+OUTCOME_ERROR = "error"
+OUTCOME_RETRYABLE = "retryable"
+
+
+def mask_name(name: str) -> str:
+    """日志里只保留姓氏，避免输出完整乘车人姓名。"""
+    text = str(name or "").strip()
+    if not text:
+        return "***"
+    return text[0] + ("*" if len(text) == 1 else "*" * (len(text) - 1))
+
+
+def passenger_key(passenger: dict) -> str:
+    """生成不暴露证件号的稳定键；同名同证件只对应同一人。"""
+    id_type = str(passenger.get("passenger_id_type_code") or "")
+    id_no = str(passenger.get("passenger_id_no") or "").strip()
+    if id_no and "*" not in id_no:
+        raw = ("id:%s:%s" % (id_type, id_no)).encode("utf-8")
+    else:
+        raw = ("name:%s" % passenger.get("passenger_name", "")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
+@dataclass(frozen=True)
+class TripTarget:
+    from_station: str
+    to_station: str
+    from_code: str
+    to_code: str
+    train_date: str
+    trains: tuple[str, ...] = ()
+    seats: tuple[str, ...] = ("二等座",)
+    passengers: tuple[str, ...] = ()
+    ticket_type: Optional[str] = None
+    passenger_ticket_types: tuple[tuple[str, str], ...] = ()
+    max_retry: int = 10 ** 9
+    exclude_trains: tuple[str, ...] = ()
+    train_types: tuple[str, ...] = TRAIN_TYPE_CODES
+    sort_by: str = "departure_asc"
+    depart_from: str = "00:00"
+    depart_to: str = "23:59"
+    arrive_from: str = "00:00"
+    arrive_to: str = "23:59"
+    sale_date: str = ""
+    sale_time: str = ""
+    presale_days: int = 15
+
+    @property
+    def key(self) -> str:
+        """用于状态库的行程指纹；乘客只保存摘要，不含原文。"""
+        payload = {
+            "from": self.from_code,
+            "to": self.to_code,
+            "date": self.train_date,
+            "trains": self.trains,
+            "seats": self.seats,
+            "passengers": tuple(
+                hashlib.sha256(str(p).encode("utf-8")).hexdigest()[:12]
+                for p in self.passengers
+            ),
+        }
+        raw = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:20]
+
+    @property
+    def scope_key(self) -> str:
+        """账号级防重范围：同一出发地、目的地、乘车日期共用一把锁。"""
+        payload = {
+            "from": self.from_code,
+            "to": self.to_code,
+            "date": self.train_date,
+        }
+        raw = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:20]
+
+    def ticket_type_for(self, token: str, passenger: dict) -> Optional[str]:
+        overrides = dict(self.passenger_ticket_types)
+        if token in overrides:
+            return overrides[token]
+        name = str(passenger.get("passenger_name") or "")
+        if name in overrides:
+            return overrides[name]
+        if self.ticket_type:
+            return self.ticket_type
+        return None
+
+
+@dataclass(frozen=True)
+class NotifyConfig:
+    wecom_webhook: str = field(default="", repr=False)
+    serverchan_key: str = field(default="", repr=False)
+    bark_url: str = field(default="", repr=False)
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.wecom_webhook or self.serverchan_key or self.bark_url)
+
+
+@dataclass(frozen=True)
+class RuntimePolicy:
+    poll_interval: float = 4.0
+    jitter: float = 0.8
+    transaction_gap: float = 0.5
+    order_deadline: float = 45.0
+    order_wait_timeout: float = 120.0
+    max_backoff: float = 120.0
+    hit_notice_interval: float = 30.0
+    sale_interval: float = 3.0
+    sale_lead_seconds: float = 20.0
+    sale_window_seconds: float = 180.0
+
+
+@dataclass(frozen=True)
+class AccountConfig:
+    name: str
+    cookie: str = field(default="", repr=False)
+
+
+@dataclass(frozen=True)
+class RunnerJob:
+    account_name: str
+    cookie: str = field(repr=False)
+    target: TripTarget = field(default_factory=lambda: TripTarget("", "", "", "", ""))
+    mode: str = MODE_BUY
+
+    @property
+    def job_id(self) -> str:
+        raw = "%s|%s|%s" % (self.account_name, self.target.key, self.mode)
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+@dataclass(frozen=True)
+class RunOutcome:
+    kind: str
+    order_ids: tuple[str, ...] = ()
+    message: str = ""
+    run_id: Optional[int] = None
+    reconciled: bool = False
+
+    @property
+    def order_id(self) -> str:
+        return self.order_ids[0] if self.order_ids else ""

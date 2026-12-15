@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.venv/
+dist/
+
+# 登录态、账号、运行状态和日志均属于本机敏感数据
+cache/
+config.local.yaml
+*.local.yaml
+
+# 不要把直接写入了 Cookie 的配置提交到版本库
+config.yaml
