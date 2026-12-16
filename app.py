@@ -36,7 +36,7 @@ from login_qr import (
 from logging_utils import account_prefix, configure_logging, redact_text
 from notify import AsyncNotifier
 from query import (
-    discover_query_path, list_candidates, query, ticket_matches_route, train_type_key,
+    candidate_report, discover_query_path, query, ticket_row_key, train_type_key,
 )
 from session import RailSession
 from settings import read_notify_config, read_station_aliases_config
@@ -1303,7 +1303,13 @@ class App(tk.Tk):
             bg=SURFACE, fg=MUTED, font=("Microsoft YaHei UI", 8),
         ).pack(anchor="w", pady=(2, 6))
 
-        field_label(train_body, "首选类型").pack(anchor="w", pady=(2, 4))
+        type_head = tk.Frame(train_body, bg=SURFACE)
+        type_head.pack(fill="x", pady=(2, 4))
+        field_label(type_head, "可选车次类型（T/Z/K 属普速/其他）").pack(side="left")
+        ttk.Button(
+            type_head, text="全选", style="SmallAccent.TButton",
+            command=self._select_all_train_types,
+        ).pack(side="right")
         type_row = tk.Frame(train_body, bg=SURFACE)
         type_row.pack(fill="x")
         for code in TRAIN_TYPE_CODES:
@@ -1333,14 +1339,14 @@ class App(tk.Tk):
             font=("Microsoft YaHei UI", 11, "bold"),
         ).pack(side="left")
         tk.Label(
-            time_head, text="默认按具体时刻匹配；不限制就取消对应「限定」。",
+            time_head, text="按时段找票请点「时间段范围」；「具体时刻」是目标±容差。",
             bg=SURFACE, fg=MUTED, font=("Microsoft YaHei UI", 9),
         ).pack(side="left", padx=(10, 0), pady=(2, 0))
 
         self.time_mode_var = tk.StringVar(value=self.prefs["time_mode"])
         mode_row = tk.Frame(right, bg=SURFACE)
         mode_row.pack(fill="x", pady=(0, 6))
-        for label, value in (("具体时刻（推荐）", "exact"), ("时间段范围", "range")):
+        for label, value in (("具体时刻（目标±容差）", "exact"), ("时间段范围（起止时刻）", "range")):
             tk.Radiobutton(
                 mode_row, text=label, value=value, variable=self.time_mode_var,
                 command=self._on_time_mode_change, indicatoron=False,
@@ -1513,8 +1519,17 @@ class App(tk.Tk):
                     "%s目标 %s ±%d 分钟（实际匹配 %s–%s）"
                     % (label, target_var.get(), tolerance, low, high)
                 )
-        suffix = "。勾选限定项后即按具体时刻自动筛选并开抢。" if not active else "。只有匹配该时刻范围的车次才会进入抢票。"
+        if not active:
+            suffix = "。当前未限定时刻；如需按目标时刻筛选，请勾选「限定出发 / 到达」。"
+        else:
+            suffix = "。这是目标时刻±容差，不是出发起止时段；只有同时匹配出发与到达的车次才会进入候选。"
         self.time_hint_var.set("具体时刻匹配：" + "；".join(parts) + suffix)
+
+    def _select_all_train_types(self):
+        for variable in self.train_type_vars.values():
+            variable.set(True)
+        if not self._is_busy():
+            self.state_var.set("已勾选全部车次类型（含 T/Z/K 等普速/其他列车）")
 
     def _build_people_tab(self):
         self.tab_people.grid_rowconfigure(0, weight=1)
@@ -2494,56 +2509,215 @@ class App(tk.Tk):
         account, cookie = chosen[0]
         self.log("使用账号 %s 按主界面当前行程查询可选票（只查询，不会下单）" % account)
         threading.Thread(
-            target=self._preview_worker, args=(account, cookie, target),
+            target=self._preview_worker,
+            args=(account, cookie, target, self.time_mode_var.get()),
             name="ticket-preview", daemon=True,
         ).start()
 
-    def _preview_worker(self, account, cookie, target):
+    def _preview_worker(self, account, cookie, target, time_mode="exact"):
         sess = None
         try:
             sess = RailSession(cookie, background_interval=3.0, transaction_interval=0.5)
             sess.bootstrap()
             query_url = discover_query_path(sess)
-            candidates = []
-            for route in target.route_options():
+            route_options = target.route_options()
+            allowed_routes = {
+                (option.from_code.upper(), option.to_code.upper()): option
+                for option in route_options
+            }
+            collected = {}
+            seen_rows = set()
+            station_ignored = 0
+            for route in route_options:
                 tickets, _ = query(
                     sess, target.train_date, route.from_code, route.to_code, query_url
                 )
-                matched_tickets = [
-                    ticket for ticket in tickets
-                    if ticket_matches_route(ticket, route.from_code, route.to_code)
-                ]
-                found = list_candidates(
-                    matched_tickets, target.trains, target.seats,
-                    passenger_count=max(1, len(target.passengers)),
-                    exclude_trains=target.exclude_trains,
-                    train_types=target.train_types,
-                    depart_from=target.depart_from, depart_to=target.depart_to,
-                    arrive_from=target.arrive_from, arrive_to=target.arrive_to,
-                    sort_by=target.sort_by,
-                )
-                if not found:
-                    continue
-                for ticket, seat in found:
-                    item = dict(ticket)
-                    item["_route_label"] = route.label
-                    item["_route_changed"] = (
-                        route.from_code != target.from_code
-                        or route.to_code != target.to_code
+                for ticket in tickets:
+                    actual_codes = (
+                        str(ticket.get("from_code") or "").strip().upper(),
+                        str(ticket.get("to_code") or "").strip().upper(),
                     )
-                    candidates.append((item, seat))
-                break
-            self.events.put(("preview_done", (candidates, None, target)))
+                    identity = ticket_row_key(ticket)
+                    first_seen = identity not in seen_rows
+                    seen_rows.add(identity)
+                    if actual_codes not in allowed_routes:
+                        if first_seen:
+                            station_ignored += 1
+                        continue
+                    prefer_this_row = (
+                        route.from_code.upper() == actual_codes[0]
+                        and route.to_code.upper() == actual_codes[1]
+                    )
+                    existing = collected.get(identity)
+                    if existing is None or (prefer_this_row and not existing[1]):
+                        collected[identity] = (ticket, prefer_this_row)
+            allowed_tickets = [ticket for ticket, _preferred in collected.values()]
+            found, report = candidate_report(
+                allowed_tickets, target.trains, target.seats,
+                passenger_count=max(1, len(target.passengers)),
+                exclude_trains=target.exclude_trains,
+                train_types=target.train_types,
+                depart_from=target.depart_from, depart_to=target.depart_to,
+                arrive_from=target.arrive_from, arrive_to=target.arrive_to,
+                sort_by=target.sort_by,
+            )
+            report["station_ignored"] = station_ignored
+            report["unique_rows"] = len(seen_rows)
+            report["route_labels"] = [option.label for option in route_options]
+            report["time_mode"] = time_mode
+            candidates = []
+            for ticket, seat in found:
+                actual_codes = (
+                    str(ticket.get("from_code") or "").strip().upper(),
+                    str(ticket.get("to_code") or "").strip().upper(),
+                )
+                actual_route = allowed_routes[actual_codes]
+                item = dict(ticket)
+                item["_route_label"] = actual_route.label
+                item["_route_changed"] = (
+                    actual_route.from_code != target.from_code
+                    or actual_route.to_code != target.to_code
+                )
+                candidates.append((item, seat))
+            self.events.put(("preview_done", (candidates, None, target, report)))
         except AuthExpired as exc:
-            self.events.put(("preview_done", (None, "登录态失效：" + redact_text(exc), target)))
+            self.events.put((
+                "preview_done", (None, "登录态失效：" + redact_text(exc), target, None),
+            ))
         except Exception as exc:
-            self.events.put(("preview_done", (None, "查询失败：" + redact_text(exc), target)))
+            self.events.put((
+                "preview_done", (None, "查询失败：" + redact_text(exc), target, None),
+            ))
         finally:
             if sess is not None:
                 sess.close()
 
+    @staticmethod
+    def _preview_empty_detail(target, report):
+        report = report or {}
+        lines = []
+        routes = report.get("route_labels") or [option.label for option in target.route_options()]
+        lines.append("允许的到发站组合：" + "、".join(routes))
+        total = int(report.get("total", 0) or 0)
+        unique_rows = int(report.get("unique_rows", total) or 0)
+        ignored = int(report.get("station_ignored", 0) or 0)
+        lines.append("12306 返回去重车次 %d 趟，其中 %d 趟属于允许站点。" % (unique_rows, total))
+        if ignored:
+            lines.append("另有 %d 趟不在站点白名单内（例如邵阳北等），已排除。" % ignored)
+        removed = report.get("removed") or {}
+        examples = report.get("examples") or {}
+        reasons = []
+        if removed.get("not_whitelisted"):
+            reasons.append("“优先车次”白名单排除了 %d 趟。" % removed["not_whitelisted"])
+        if removed.get("excluded_trains"):
+            reasons.append("“排除车次”排除了 %d 趟。" % removed["excluded_trains"])
+        if removed.get("train_type"):
+            ex = examples.get("train_type") or []
+            ex_text = "、".join(
+                "%s（%s）" % (
+                    item.get("train_code", ""),
+                    TRAIN_TYPE_LABELS.get(item.get("train_type"), item.get("train_type", "")),
+                )
+                for item in ex
+            )
+            allowed_types = report.get("allowed_types") or []
+            missing_types = [
+                TRAIN_TYPE_LABELS[code] for code in TRAIN_TYPE_CODES
+                if code not in allowed_types
+            ]
+            detail = "“首选类型”排除了 %d 趟" % removed["train_type"]
+            if ex_text:
+                detail += "，例如 %s" % ex_text
+            if missing_types:
+                detail += "；当前未勾选：%s" % "、".join(missing_types)
+            reasons.append(detail + "。")
+        if removed.get("not_bookable"):
+            reasons.append("12306 标记为暂不可订的有 %d 趟。" % removed["not_bookable"])
+        if removed.get("missing_secret"):
+            reasons.append("缺少下单凭证的有 %d 趟。" % removed["missing_secret"])
+        windows = report.get("time_windows") or {}
+        if removed.get("depart_time"):
+            ex = examples.get("depart_time") or []
+            ex_text = "、".join(
+                "%s %s" % (item.get("train_code", ""), item.get("start_time", ""))
+                for item in ex
+            )
+            detail = "出发时间窗 %s–%s 排除了 %d 趟" % (
+                windows.get("depart_from", target.depart_from),
+                windows.get("depart_to", target.depart_to),
+                removed["depart_time"],
+            )
+            if ex_text:
+                detail += "，例如 %s" % ex_text
+            reasons.append(detail + "。")
+        if removed.get("arrive_time"):
+            ex = examples.get("arrive_time") or []
+            ex_text = "、".join(
+                "%s %s" % (item.get("train_code", ""), item.get("arrive_time", ""))
+                for item in ex
+            )
+            detail = "到达时间窗 %s–%s 排除了 %d 趟" % (
+                windows.get("arrive_from", target.arrive_from),
+                windows.get("arrive_to", target.arrive_to),
+                removed["arrive_time"],
+            )
+            if ex_text:
+                detail += "，例如 %s" % ex_text
+            reasons.append(detail + "。")
+        if removed.get("seat_or_inventory"):
+            seats = "、".join(report.get("seat_order") or list(target.seats))
+            ex = examples.get("seat_or_inventory") or []
+            ex_text = "、".join(
+                "%s（%s）" % (
+                    item.get("train_code", ""),
+                    "，".join(
+                        "%s余票%s" % (seat, count)
+                        for seat, count in (item.get("available") or {}).items()
+                    ),
+                )
+                for item in ex[:2]
+            )
+            detail = "席别/余票排除了 %d 趟（只查 %s，需满足 %d 位乘车人）" % (
+                removed["seat_or_inventory"], seats, report.get("required_passengers", 1),
+            )
+            if ex_text:
+                detail += "，例如 %s" % ex_text
+            reasons.append(detail + "。")
+        if reasons:
+            lines.append("")
+            lines.append("主要是被以下条件筛掉：")
+            lines.extend("• " + reason for reason in reasons[:7])
+        if report.get("time_mode") == "exact":
+            lines.append("")
+            lines.append(
+                "提示：当前是「具体时刻（目标±容差）」模式。界面的两个时刻分别是"
+                "“目标出发时刻”和“目标到达时刻”，不是出发时段的起止边界。"
+                "要按某段出发时间找票，请点「时间段范围」；到达不限制就选「全天」。"
+            )
+        if (
+            report.get("time_mode") == "range"
+            and windows.get("depart_to") not in (None, "23:59")
+            and removed.get("depart_time")
+        ):
+            lines.append(
+                "提示：出发时间上限当前为 %s，并未覆盖到 23:59；全天请直接选「全天」预设。"
+                % windows.get("depart_to")
+            )
+        if (
+            report.get("time_mode") == "range"
+            and windows.get("arrive_to") not in (None, "23:59")
+            and removed.get("arrive_time")
+        ):
+            lines.append(
+                "提示：到达时间上限当前为 %s，并未覆盖到 23:59；全天请直接选「全天」预设。"
+                % windows.get("arrive_to")
+            )
+        lines.append("")
+        lines.append("这是当前全部筛选条件叠加后的结果，不代表 12306 上全天没有票。修改条件后请重新查询。")
+        return "\n".join(lines)
+
     def _on_preview_done(self, payload):
-        candidates, error, target = payload
+        candidates, error, target, report = payload
         self._previewing = False
         self._update_controls()
         if self._close_when_done:
@@ -2555,10 +2729,12 @@ class App(tk.Tk):
             messagebox.showerror("查询失败", error, parent=self)
             return
         if not candidates:
-            self.state_var.set("当前条件下暂无满足乘车人数的可购余票")
+            self.state_var.set("当前筛选条件下没有匹配车次，请查看筛选诊断")
+            detail = self._preview_empty_detail(target, report)
+            self.log("可选票查询没有匹配车次：" + detail.replace("\n", " | "))
             messagebox.showinfo(
-                "暂无符合条件的票",
-                "可按提示放宽时间、车次类型、席别或人数条件后再查询；也可以直接开始监控等待余票。",
+                "当前筛选条件下没有匹配车次",
+                detail,
                 parent=self,
             )
             return

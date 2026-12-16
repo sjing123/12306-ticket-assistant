@@ -78,3 +78,13 @@ python -m PyInstaller --noconfirm --clean --distpath "$root\dist_onedir_new" --w
 - `config.yaml` 顶层可选 `station_aliases`，按 `站点 -> {departure: [...], arrival: [...]}` 配置，和内置默认合并；`[]` 关闭该端点的内置替换。桌面端在 `App.__init__` 读取并传 `self.station_alias_rules`，行程卡片实时显示生效白名单。
 - 预览 `_preview_worker` 与引擎同序尝试组合，并给每个候选附加 `_route_label`；`PreviewDialog` 增加“实际到发站”列。
 - 回归入口：`tests/test_station_aliases.py`（14 个），全量 144 个 unittest；改白名单逻辑后必须同时跑正向长沙→邵阳、反向邵阳→长沙和真实提交参数断言。
+
+## v1.2.2 查票筛选修复（2026-12-16）
+
+- 真实 12306 查询返回按城市组合展开的多条实际站点行：查 CSQ→SYQ 会同时返回 CWQ→SYQ、CWQ→OVQ 等。旧 `ticket_matches_route` 单组过滤 + 第一组有结果就停止，会漏掉同在白名单内的其他站点组合；v1.2.2 改为所有允许组合统一汇总、去重后再 `pick`。
+- `engine._poll_loop` 与 `app._preview_worker` 使用同一策略：对 `target.route_options()` 每个组合串行查询，按 `(train_no, train_code, from_code, to_code, start_time, arrive_time, secret_str)` 去重，再以完整 `route_options` 的 `(from_code,to_code)` 集合做白名单过滤；实际命中的 option 从映射取。
+- 真实数据验证：CSQ→SYQ / CWQ→SYQ 都返回 39 趟；白名单允许长沙/长沙南出发且到达邵阳，排除所有到 OVQ 的行。此前日志的“已忽略 37 趟（长沙→邵阳）+ 15 趟（长沙南→邵阳）”就是未聚合前的症状。
+- `query.candidate_report()` 保留 `list_candidates()` 外部行为并返回过滤漏斗报告（removed counts + 样例 + allowed_types + time windows）。`app._preview_empty_detail()` 将报告转成面向用户的诊断文案，包含“具体时刻不是时段”“未勾选普速/其他”等提示。
+- UI：`具体时刻（目标±容差）` / `时间段范围（起止时刻）`；类型标题“可选车次类型（T/Z/K 属普速/其他）”旁增“全选”按钮（`_select_all_train_types`）。
+- 用户实例排查要点：`ui_preferences.json` 可能是 `time_mode=exact, depart_at=06:55, arrive_at=08:13, tolerances=0, train_types=[GC,D]`；T6247 06:55–08:13 属于 OTHER，必须勾选普速/其他，或改用时间段范围。
+- v1.2.2 回归：新增 6 个测试（站点行聚合去重（含不同 secret_str 的重复行取匹配查询副本）、主/备选同时有票时仍比较全部站点、类型/时间/席位诊断、空结果提示文本），全量 150 个 unittest；UI 冒烟检查包含“全选”按钮动作与时间提示。

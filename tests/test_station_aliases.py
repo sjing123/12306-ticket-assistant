@@ -8,14 +8,14 @@ from unittest.mock import MagicMock, patch
 
 import yaml
 
-from app import _build_target
+from app import App as DesktopApp, _build_target
 from domain import (
     MODE_BUY, OUTCOME_ORDERED, TRAIN_TYPE_CODES, RunOutcome, RunnerJob, RuntimePolicy,
     TripTarget,
 )
 from engine import AccountRunner, CommitGate, CriticalTracker
 from errors import ConfigError
-from query import ticket_matches_route
+from query import candidate_report, ticket_matches_route
 from settings import load_config, resolve_station_codes
 from station_rules import (
     StationAliasRules, parse_station_aliases, station_choices,
@@ -245,6 +245,57 @@ class EngineAliasRoutingTest(unittest.TestCase):
         self.assertEqual(route.label, "邵阳→长沙南")
         self.assertEqual(route.from_code, "SYQ")
 
+    def test_all_allowed_station_pairs_are_aggregated_without_duplicates(self):
+        target = resolve_station_codes(_target("长沙", "邵阳"), STATIONS)
+        # 12306 按城市组合返回时，同一次查询里可能同时出现多个实际站点组合。
+        mixed = [
+            _ticket("T6247", "CWQ", "SYQ"),
+            _ticket("T6293", "CWQ", "SYQ"),
+            _ticket("G600", "CSQ", "SYQ"),
+            _ticket("G99", "CWQ", "OVQ"),
+        ]
+        mixed[0]["start_time"], mixed[0]["arrive_time"] = "06:55", "08:13"
+        mixed[1]["start_time"], mixed[1]["arrive_time"] = "06:50", "08:20"
+        mixed[2]["start_time"], mixed[2]["arrive_time"] = "09:00", "10:30"
+        mixed[3]["start_time"], mixed[3]["arrive_time"] = "07:07", "08:00"
+        runner, query_mock, outcome = self._run_loop(
+            target, [([dict(t) for t in mixed], ""), ([dict(t) for t in mixed], "")]
+        )
+        self.assertEqual(outcome.kind, OUTCOME_ORDERED)
+        self.assertEqual(query_mock.call_count, 2)
+        route = runner._execute_order.call_args.kwargs["route"]
+        self.assertEqual(route.label, "长沙南→邵阳")
+        hit = runner._execute_order.call_args.args[1]
+        self.assertEqual(hit["train_code"], "T6293")  # 06:50 是允许站点中最早的可购车次
+
+    def test_earlier_fallback_station_candidate_is_not_ignored_when_primary_also_has_one(self):
+        target = resolve_station_codes(_target("长沙", "邵阳"), STATIONS)
+        primary = _ticket("G600", "CSQ", "SYQ")
+        primary["start_time"] = "09:00"
+        fallback = _ticket("G2", "CWQ", "SYQ")
+        fallback["start_time"] = "07:00"
+        runner, query_mock, outcome = self._run_loop(
+            target, [([primary], ""), ([fallback], "")]
+        )
+        self.assertEqual(outcome.kind, OUTCOME_ORDERED)
+        hit = runner._execute_order.call_args.args[1]
+        self.assertEqual(hit["train_code"], "G2")
+        self.assertEqual(runner._execute_order.call_args.kwargs["route"].label, "长沙南→邵阳")
+
+    def test_duplicate_rows_with_different_secret_use_the_matching_query_copy(self):
+        target = resolve_station_codes(_target("长沙", "邵阳"), STATIONS)
+        primary_copy = _ticket("T6247", "CWQ", "SYQ")
+        primary_copy["secret_str"] = "secret-from-changsha-query"
+        exact_copy = _ticket("T6247", "CWQ", "SYQ")
+        exact_copy["secret_str"] = "secret-from-changshanan-query"
+        runner, query_mock, outcome = self._run_loop(
+            target, [([primary_copy], ""), ([exact_copy], "")]
+        )
+        self.assertEqual(outcome.kind, OUTCOME_ORDERED)
+        hit = runner._execute_order.call_args.args[1]
+        self.assertEqual(hit["secret_str"], "secret-from-changshanan-query")
+        self.assertEqual(runner._execute_order.call_args.kwargs["route"].label, "长沙南→邵阳")
+
     def test_order_submit_and_notifications_use_actual_whitelisted_stations(self):
         target = resolve_station_codes(_target("长沙", "邵阳"), STATIONS)
         notifier = DummyNotifier()
@@ -274,6 +325,64 @@ class EngineAliasRoutingTest(unittest.TestCase):
         self.assertEqual(submit_args[3], "长沙南")
         self.assertEqual(submit_args[4], "邵阳")
         self.assertIn("长沙南→邵阳", notifier.messages[0][1])
+
+
+class CandidateDiagnosticsTest(unittest.TestCase):
+    def test_type_filter_explains_why_t_trains_are_missing(self):
+        ticket = _ticket("T6247", "CWQ", "SYQ")
+        ticket["start_time"], ticket["arrive_time"] = "06:55", "08:13"
+        found, report = candidate_report(
+            [ticket], train_types=("GC", "D"), passenger_count=1,
+            depart_from="06:55", depart_to="06:55",
+            arrive_from="08:13", arrive_to="08:13",
+        )
+        self.assertEqual(found, [])
+        self.assertEqual(report["removed"]["train_type"], 1)
+        self.assertEqual(report["examples"]["train_type"], [
+            {"train_code": "T6247", "train_type": "OTHER"},
+        ])
+        found, report = candidate_report(
+            [ticket], train_types=("GC", "D", "OTHER"), passenger_count=1,
+            depart_from="06:55", depart_to="06:55",
+            arrive_from="08:13", arrive_to="08:13",
+        )
+        self.assertEqual([(item["train_code"], seat) for item, seat in found], [("T6247", "二等座")])
+        self.assertEqual(report["removed"]["train_type"], 0)
+
+    def test_time_and_seat_filters_are_reported(self):
+        late = _ticket("G1", "CSQ", "SYQ")
+        late["start_time"], late["arrive_time"] = "23:30", "23:59"
+        short = _ticket("G2", "CSQ", "SYQ")
+        short["seats"] = {"二等座": 1}
+        found, report = candidate_report(
+            [late, short], seats=["二等座"], passenger_count=2,
+            train_types=("GC", "D", "OTHER"),
+            depart_from="00:00", depart_to="23:00",
+            arrive_from="00:00", arrive_to="23:59",
+        )
+        self.assertEqual(found, [])
+        self.assertEqual(report["removed"]["depart_time"], 1)
+        self.assertEqual(report["removed"]["seat_or_inventory"], 1)
+
+    def test_empty_preview_message_names_trains_and_time_mode(self):
+        target = resolve_station_codes(_target("长沙", "邵阳"), STATIONS)
+        report = {
+            "time_mode": "exact", "total": 2, "unique_rows": 3,
+            "station_ignored": 1, "route_labels": ["长沙→邵阳", "长沙南→邵阳"],
+            "allowed_types": ["D", "GC"],
+            "examples": {"train_type": [{"train_code": "T6247", "train_type": "OTHER"}]},
+            "removed": {"train_type": 2},
+            "time_windows": {
+                "depart_from": "06:55", "depart_to": "06:55",
+                "arrive_from": "08:13", "arrive_to": "08:13",
+            },
+        }
+        text = DesktopApp._preview_empty_detail(target, report)
+        self.assertIn("T6247（普速/其他）", text)
+        self.assertIn("当前未勾选：普速/其他", text)
+        self.assertIn("具体时刻", text)
+        self.assertIn("不是出发时段的起止边界", text)
+        self.assertIn("不代表 12306 上全天没有票", text)
 
 
 if __name__ == "__main__":

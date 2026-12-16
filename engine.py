@@ -24,7 +24,7 @@ from order import (
     build_passenger_strings, check_order, confirm, init_dc, list_passengers,
     match_passengers, query_unfinished_ids, queue_count, submit_request, wait_order,
 )
-from query import discover_query_path, pick, query, resolve_query_url, ticket_matches_route
+from query import discover_query_path, pick, query, resolve_query_url, ticket_row_key
 from session import RailSession
 from server_clock import ServerClock, format_china_time, sale_start_epoch
 from state import (
@@ -449,7 +449,13 @@ class AccountRunner:
                 hit = None
                 seat = None
                 matched_route = None
-                page_count = 0
+                allowed_routes = {
+                    (option.from_code.upper(), option.to_code.upper()): option
+                    for option in route_options
+                }
+                collected = {}
+                seen_rows = set()
+                ignored_count = 0
                 for route in route_options:
                     if not query_url:
                         query_url = discover_query_path(sess)
@@ -461,37 +467,50 @@ class AccountRunner:
                         if candidate and candidate != query_url:
                             self._log(logging.INFO, "查询端点已更新")
                             query_url = candidate
-                    matched_tickets = [
-                        ticket for ticket in tickets
-                        if ticket_matches_route(ticket, route.from_code, route.to_code)
-                    ]
-                    rejected = len(tickets) - len(matched_tickets)
-                    if rejected:
-                        self._log(
-                            logging.WARNING,
-                            "已忽略 %d 趟与目标到发站不一致的车次（期望 %s→%s）",
-                            rejected, route.from_station, route.to_station,
+                    for ticket in tickets:
+                        actual_codes = (
+                            str(ticket.get("from_code") or "").strip().upper(),
+                            str(ticket.get("to_code") or "").strip().upper(),
                         )
-                    page_count += len(matched_tickets)
-                    candidate_hit, candidate_seat = pick(
-                        matched_tickets, self.target.trains, self.target.seats,
-                        passenger_count=passenger_count,
-                        exclude_trains=self.target.exclude_trains,
-                        train_types=self.target.train_types,
-                        depart_from=self.target.depart_from,
-                        depart_to=self.target.depart_to,
-                        arrive_from=self.target.arrive_from,
-                        arrive_to=self.target.arrive_to,
-                        sort_by=self.target.sort_by,
+                        identity = ticket_row_key(ticket)
+                        first_seen = identity not in seen_rows
+                        seen_rows.add(identity)
+                        if actual_codes not in allowed_routes:
+                            if first_seen:
+                                ignored_count += 1
+                            continue
+                        prefer_this_row = (
+                            route.from_code.upper() == actual_codes[0]
+                            and route.to_code.upper() == actual_codes[1]
+                        )
+                        existing = collected.get(identity)
+                        if existing is None or (prefer_this_row and not existing[1]):
+                            collected[identity] = (ticket, prefer_this_row)
+                allowed_tickets = [ticket for ticket, _preferred in collected.values()]
+                page_count = len(allowed_tickets)
+                candidate_hit, candidate_seat = pick(
+                    allowed_tickets, self.target.trains, self.target.seats,
+                    passenger_count=passenger_count,
+                    exclude_trains=self.target.exclude_trains,
+                    train_types=self.target.train_types,
+                    depart_from=self.target.depart_from,
+                    depart_to=self.target.depart_to,
+                    arrive_from=self.target.arrive_from,
+                    arrive_to=self.target.arrive_to,
+                    sort_by=self.target.sort_by,
+                )
+                if candidate_hit:
+                    hit, seat = candidate_hit, candidate_seat
+                    actual_codes = (
+                        str(hit.get("from_code") or "").strip().upper(),
+                        str(hit.get("to_code") or "").strip().upper(),
                     )
-                    if candidate_hit:
-                        hit, seat, matched_route = candidate_hit, candidate_seat, route
-                        break
+                    matched_route = allowed_routes[actual_codes]
                 failures = 0
                 rate_limit_streak = 0
                 if not hit:
                     scope_text = (
-                        "全部站点组合共 %d 趟车" % page_count
+                        "白名单允许站点共 %d 趟车" % page_count
                         if len(route_options) > 1 else "本页 %d 趟车" % page_count
                     )
                     if (
@@ -504,7 +523,10 @@ class AccountRunner:
                             "监控中", "第 %d 次轮询未命中（%s）" % (attempt, scope_text)
                         )
                     if attempt == 1 or attempt % 10 == 0:
-                        self._log(logging.INFO, "轮询 #%d 未命中（%s）", attempt, scope_text)
+                        self._log(
+                            logging.INFO, "轮询 #%d 未命中（%s；白名单外 %d 趟已忽略）",
+                            attempt, scope_text, ignored_count,
+                        )
                     # 开售前待命查询只用于覆盖临界时刻，不消耗 max_retry 次数。
                     if (
                         self.mode == MODE_SALE and self._sale_epoch is not None

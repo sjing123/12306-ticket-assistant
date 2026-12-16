@@ -169,6 +169,19 @@ def ticket_matches_route(ticket: dict, from_code: str, to_code: str) -> bool:
     )
 
 
+def ticket_row_key(ticket: dict) -> tuple:
+    """同一车次同一实际到发站行的去重键；不包含会随查询入口变化的 secret_str。"""
+    return (
+        str(ticket.get("train_no") or ""),
+        str(ticket.get("train_code") or "").upper(),
+        str(ticket.get("from_code") or "").upper(),
+        str(ticket.get("to_code") or "").upper(),
+        str(ticket.get("start_time") or ""),
+        str(ticket.get("arrive_time") or ""),
+        str(ticket.get("duration") or ""),
+    )
+
+
 def train_type_key(train_code: str) -> str:
     """把车次归类为高铁/城际、动车、普速/其他。"""
     initial = str(train_code or "").strip().upper()[:1]
@@ -217,7 +230,7 @@ def _ticket_sort_key(ticket: dict, sort_by: str):
     return (start, arrive)
 
 
-def list_candidates(
+def candidate_report(
     tickets: list[dict],
     trains=None,
     seats=None,
@@ -231,18 +244,46 @@ def list_candidates(
     arrive_to: str = "23:59",
     sort_by: str = "departure_asc",
 ):
-    """按用户偏好返回所有可购的 (ticket, seat) 组合，顺序即优先级。"""
+    """按用户偏好筛选，并返回每个过滤环节淘汰的数量与少量样例。
+
+    返回 (results, report)。results 与旧 list_candidates 完全一致；
+    report 用于界面在“没有票”时说明是哪一层条件把车次过滤掉了。
+    """
     whitelist = [str(code).upper() for code in (trains or [])]
     excluded = {str(code).upper() for code in (exclude_trains or [])}
     allowed_types = set(train_types) if train_types else None
     seat_order = list(seats or ["二等座"])
     required = max(1, int(passenger_count or 1))
+    removed = {
+        "not_whitelisted": 0,
+        "excluded_trains": 0,
+        "train_type": 0,
+        "not_bookable": 0,
+        "missing_secret": 0,
+        "depart_time": 0,
+        "arrive_time": 0,
+        "seat_or_inventory": 0,
+    }
+    examples = {
+        "train_type": [],
+        "depart_time": [],
+        "arrive_time": [],
+        "seat_or_inventory": [],
+    }
+
+    def add_example(key: str, item: dict):
+        bucket = examples[key]
+        if any(existing.get("train_code") == item.get("train_code") for existing in bucket):
+            return
+        if len(bucket) < 3:
+            bucket.append(item)
 
     if whitelist:
         by_code: dict[str, list[dict]] = {}
         for ticket in tickets:
             by_code.setdefault(str(ticket.get("train_code", "")).upper(), []).append(ticket)
         ordered = [ticket for code in whitelist for ticket in by_code.get(code, [])]
+        removed["not_whitelisted"] = len(tickets) - len(ordered)
     else:
         ordered = sorted(tickets, key=lambda ticket: _ticket_sort_key(ticket, sort_by))
 
@@ -250,24 +291,77 @@ def list_candidates(
     for ticket in ordered:
         code = str(ticket.get("train_code", "")).upper()
         if code in excluded:
+            removed["excluded_trains"] += 1
             continue
-        if allowed_types is not None and train_type_key(code) not in allowed_types:
+        type_key = train_type_key(code)
+        if allowed_types is not None and type_key not in allowed_types:
+            removed["train_type"] += 1
+            add_example("train_type", {"train_code": code, "train_type": type_key})
             continue
         if str(ticket.get("can_buy", "")).lower() != "y":
+            removed["not_bookable"] += 1
             continue
         if not ticket.get("secret_str"):
+            removed["missing_secret"] += 1
             continue
         if (depart_from, depart_to) != ("00:00", "23:59"):
             if not _within_window(ticket.get("start_time", ""), depart_from, depart_to):
+                removed["depart_time"] += 1
+                add_example("depart_time", {
+                    "train_code": code, "start_time": ticket.get("start_time", ""),
+                })
                 continue
         if (arrive_from, arrive_to) != ("00:00", "23:59"):
             if not _within_window(ticket.get("arrive_time", ""), arrive_from, arrive_to):
+                removed["arrive_time"] += 1
+                add_example("arrive_time", {
+                    "train_code": code, "arrive_time": ticket.get("arrive_time", ""),
+                })
                 continue
         seat_counts = ticket.get("seats") or {}
+        matched_seats = []
         for seat in seat_order:
             if int(seat_counts.get(seat, 0) or 0) >= required:
-                results.append((ticket, seat))
-    return results
+                matched_seats.append(seat)
+        if not matched_seats:
+            removed["seat_or_inventory"] += 1
+            add_example("seat_or_inventory", {
+                "train_code": code,
+                "available": {
+                    seat: int(seat_counts.get(seat, 0) or 0)
+                    for seat in seat_order
+                },
+            })
+            continue
+        for seat in matched_seats:
+            results.append((ticket, seat))
+    report = {
+        "total": len(tickets),
+        "candidate_rows": len(results),
+        "removed": removed,
+        "examples": examples,
+        "required_passengers": required,
+        "seat_order": seat_order,
+        "allowed_types": sorted(allowed_types) if allowed_types is not None else None,
+        "time_windows": {
+            "depart_from": depart_from, "depart_to": depart_to,
+            "arrive_from": arrive_from, "arrive_to": arrive_to,
+        },
+    }
+    return results, report
+
+
+def list_candidates(
+    tickets: list[dict],
+    trains=None,
+    seats=None,
+    passenger_count: int = 1,
+    **preferences,
+):
+    """按用户偏好返回所有可购的 (ticket, seat) 组合，顺序即优先级。"""
+    return candidate_report(
+        tickets, trains, seats, passenger_count=passenger_count, **preferences
+    )[0]
 
 
 def pick(
