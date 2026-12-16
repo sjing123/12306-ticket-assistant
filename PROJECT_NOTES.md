@@ -88,3 +88,10 @@ python -m PyInstaller --noconfirm --clean --distpath "$root\dist_onedir_new" --w
 - UI：`具体时刻（目标±容差）` / `时间段范围（起止时刻）`；类型标题“可选车次类型（T/Z/K 属普速/其他）”旁增“全选”按钮（`_select_all_train_types`）。
 - 用户实例排查要点：`ui_preferences.json` 可能是 `time_mode=exact, depart_at=06:55, arrive_at=08:13, tolerances=0, train_types=[GC,D]`；T6247 06:55–08:13 属于 OTHER，必须勾选普速/其他，或改用时间段范围。
 - v1.2.2 回归：新增 6 个测试（站点行聚合去重（含不同 secret_str 的重复行取匹配查询副本）、主/备选同时有票时仍比较全部站点、类型/时间/席位诊断、空结果提示文本），全量 150 个 unittest；UI 冒烟检查包含“全选”按钮动作与时间提示。
+
+## 发布声明与 SmartScreen 提示（2026-12-16）
+
+- 便携版 EXE 目前无代码签名，Windows SmartScreen 会以“无法识别的应用”拦截。该提示是 Windows 对未签名/低信誉发布者的系统行为，修改程序代码或重新打包不会消除，签名后首版也仍可能提示。
+- 每次发布：在最终构建产物上计算 ZIP 的 SHA-256，并写入对应 Release 正文与 `.github/RELEASE_NOTES_TEMPLATE.md` 要求的“下载文件校验”；签名后不要改 EXE，也不要再重新压缩出不同字节。
+- 每个 Release 正文都要包含“Windows SmartScreen 提示”和“使用声明”：只认本仓库 Releases、先校验 SHA-256、确认后再点「更多信息 → 仍要运行」、不要关闭系统防护、校验不符停止使用；非官方、与 12306 无关联、自动下单真实占座、风险自担。
+- 仅更新仓库文档或 Release 正文时不需要重建便携版；如更新了随包文档并重新压缩，必须同步更新 Release 附件和校验值。历史 v1.2.2 附件保持原样。
