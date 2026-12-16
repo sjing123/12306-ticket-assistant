@@ -56,3 +56,25 @@ python -m PyInstaller --noconfirm --clean --distpath "$root\dist_onedir_new" --w
 - 订单上限：`runtime.max_orders`（0=不限）。`CommitGate(enabled, max_orders)` 与 `CompositeCommitGate` 组合组内闸门和全局预算闸门，达到上限后停止全部账号继续确认；待核对时全局预算闸门也会阻断全部账号。
 - 通知：`Competition._notify_outcome` 发送登录失效/待核对/达到上限/异常；`AccountRunner._notify_order_success` 带行程与乘车人数，并通过 `AsyncNotifier.send_after` 安排约 20/10/5 分钟付款提醒；`TaskCoordinator._notify_summary` 在多账号结束时发送汇总。
 - 测试入口：`tests/test_task_controls_notify.py`，覆盖全局闸门、策略映射、通知文本、延迟通知、配置与偏好迁移。
+
+## v1.2.0 界面改版（2026-12-16）
+
+- 样式与小组件集中在 `ui_kit.py`：`Card`、`LogoMark`、`NavItem`、配色常量；业务代码仍在 `app.py`，不改后端状态机与账号隔离逻辑。
+- 主窗口由 `_build_ui()` 组装：左侧 `_build_sidebar()` 五页导航，右侧 `_build_header()` 顶部账号操作、
+  `_build_action_bar()` 底部固定状态条与主要按钮、`page_host` 承载五个页面（`_pages` 字典）。
+- 页面切换入口 `_show_page(key)`（key：trip / people / tasks / log / accounts），会同步标题、副标题、侧栏高亮和“小提示”。
+- 任务统计在 `_refresh_task_summary()` 中更新 `metric_vars`；`_on_task_status()` 按状态给 Treeview 行设置标签。
+- 运行策略变量（`interval_var`、`success_policy_var`、`max_orders_var`）现在在任务进度页创建，变量名与偏好保存格式未变。
+- 预览与开售弹窗先预留底部操作区，再让表格/卡片填充；改弹窗时保持这个 pack 顺序，避免底部按钮被挤出可见区。
+- 本地界面冒烟脚本在 `tmp/ui_smoke.py`（不入库）：离线实例化 App、切换五页、验证折叠、任务标签、复制日志和三个弹窗。
+- 交付前离线回归：130 个 unittest 全绿 + `tmp/ui_smoke.py` 输出 `UI smoke checks passed` + 五页及弹窗截图人工检查。
+
+## v1.2.1 受控站点替换（2026-12-16）
+
+- 规则集中在 `station_rules.py`：`StationAliasRules`、`parse_station_aliases`、`station_choices`、`BUILTIN_STATION_ALIASES`。内置白名单只包含长沙的出发端/到达端 -> 长沙南；邵阳没有任何别名，禁止推断邵阳北。
+- `domain.RouteOption` 表示实际到发站组合；`TripTarget.from_options` / `to_options` 由 `settings.resolve_station_codes` 和 `app._build_target` 填充；`TripTarget.route_options()` 按“原站优先 -> 单端备选 -> 双端备选”排序。
+- `engine._poll_loop` 串行尝试 `route_options`，当前组合无候选才继续下一组；`query.ticket_matches_route` 对余票行的 `from_code` / `to_code` 做严格校验，异常返回的邵阳北行会被丢弃。
+- `engine._execute_order(..., route=...)` 必须用实际命中的站点名提交 `submitOrderRequest`；成功通知、日志、任务最近信息都写实际站点。新增地址时不要只改 `TripTarget.from_station` 而不传 route。
+- `config.yaml` 顶层可选 `station_aliases`，按 `站点 -> {departure: [...], arrival: [...]}` 配置，和内置默认合并；`[]` 关闭该端点的内置替换。桌面端在 `App.__init__` 读取并传 `self.station_alias_rules`，行程卡片实时显示生效白名单。
+- 预览 `_preview_worker` 与引擎同序尝试组合，并给每个候选附加 `_route_label`；`PreviewDialog` 增加“实际到发站”列。
+- 回归入口：`tests/test_station_aliases.py`（14 个），全量 144 个 unittest；改白名单逻辑后必须同时跑正向长沙→邵阳、反向邵阳→长沙和真实提交参数断言。

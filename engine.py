@@ -11,7 +11,7 @@ from typing import Callable, Optional
 from domain import (
     MODE_BUY, MODE_SALE, MODE_VALIDATE, MODE_WATCH, OUTCOME_AUTH, OUTCOME_ERROR,
     OUTCOME_EXHAUSTED, OUTCOME_ORDERED, OUTCOME_RETRYABLE, OUTCOME_STOPPED,
-    OUTCOME_UNCERTAIN, OUTCOME_VALIDATED, RunOutcome, RunnerJob, RuntimePolicy,
+    OUTCOME_UNCERTAIN, OUTCOME_VALIDATED, RouteOption, RunOutcome, RunnerJob, RuntimePolicy,
     SUCCESS_STOP_ALL, SUCCESS_STOP_GROUP, SUCCESS_STOP_NONE, SUCCESS_STOP_POLICIES,
 )
 from errors import (
@@ -24,7 +24,7 @@ from order import (
     build_passenger_strings, check_order, confirm, init_dc, list_passengers,
     match_passengers, query_unfinished_ids, queue_count, submit_request, wait_order,
 )
-from query import discover_query_path, pick, query, resolve_query_url
+from query import discover_query_path, pick, query, resolve_query_url, ticket_matches_route
 from session import RailSession
 from server_clock import ServerClock, format_china_time, sale_start_epoch
 from state import (
@@ -430,6 +430,14 @@ class AccountRunner:
         passenger_count = max(1, len(self.target.passengers)) if self.mode != MODE_WATCH else 1
         last_hit_key = None
         last_hit_notice = 0.0
+        route_options = self.target.route_options()
+        if len(route_options) > 1:
+            self._log(
+                logging.INFO,
+                "站点白名单：请求 %s→%s，按顺序尝试 %s",
+                self.target.from_station, self.target.to_station,
+                "、".join(option.label for option in route_options),
+            )
 
         while not self.stop_event.is_set() and attempt < max_retry:
             attempt += 1
@@ -438,38 +446,65 @@ class AccountRunner:
                 break
             self._emit_status("查询中", "第 %d 次轮询" % attempt)
             try:
-                if not query_url:
-                    query_url = discover_query_path(sess)
-                tickets, c_url = query(sess, self.target.train_date, self.target.from_code,
-                                       self.target.to_code, query_url)
-                if c_url:
-                    candidate = resolve_query_url(c_url)
-                    if candidate and candidate != query_url:
-                        self._log(logging.INFO, "查询端点已更新")
-                        query_url = candidate
+                hit = None
+                seat = None
+                matched_route = None
+                page_count = 0
+                for route in route_options:
+                    if not query_url:
+                        query_url = discover_query_path(sess)
+                    tickets, c_url = query(
+                        sess, self.target.train_date, route.from_code, route.to_code, query_url
+                    )
+                    if c_url:
+                        candidate = resolve_query_url(c_url)
+                        if candidate and candidate != query_url:
+                            self._log(logging.INFO, "查询端点已更新")
+                            query_url = candidate
+                    matched_tickets = [
+                        ticket for ticket in tickets
+                        if ticket_matches_route(ticket, route.from_code, route.to_code)
+                    ]
+                    rejected = len(tickets) - len(matched_tickets)
+                    if rejected:
+                        self._log(
+                            logging.WARNING,
+                            "已忽略 %d 趟与目标到发站不一致的车次（期望 %s→%s）",
+                            rejected, route.from_station, route.to_station,
+                        )
+                    page_count += len(matched_tickets)
+                    candidate_hit, candidate_seat = pick(
+                        matched_tickets, self.target.trains, self.target.seats,
+                        passenger_count=passenger_count,
+                        exclude_trains=self.target.exclude_trains,
+                        train_types=self.target.train_types,
+                        depart_from=self.target.depart_from,
+                        depart_to=self.target.depart_to,
+                        arrive_from=self.target.arrive_from,
+                        arrive_to=self.target.arrive_to,
+                        sort_by=self.target.sort_by,
+                    )
+                    if candidate_hit:
+                        hit, seat, matched_route = candidate_hit, candidate_seat, route
+                        break
                 failures = 0
                 rate_limit_streak = 0
-                hit, seat = pick(
-                    tickets, self.target.trains, self.target.seats,
-                    passenger_count=passenger_count,
-                    exclude_trains=self.target.exclude_trains,
-                    train_types=self.target.train_types,
-                    depart_from=self.target.depart_from,
-                    depart_to=self.target.depart_to,
-                    arrive_from=self.target.arrive_from,
-                    arrive_to=self.target.arrive_to,
-                    sort_by=self.target.sort_by,
-                )
                 if not hit:
+                    scope_text = (
+                        "全部站点组合共 %d 趟车" % page_count
+                        if len(route_options) > 1 else "本页 %d 趟车" % page_count
+                    )
                     if (
                         self.mode == MODE_SALE and self._sale_epoch is not None
                         and self.clock.now() < self._sale_epoch
                     ):
                         self._emit_status("开售待命", "开售前查票中，第 %d 次轮询" % max(1, attempt))
                     else:
-                        self._emit_status("监控中", "第 %d 次轮询未命中（本页 %d 趟车）" % (attempt, len(tickets)))
+                        self._emit_status(
+                            "监控中", "第 %d 次轮询未命中（%s）" % (attempt, scope_text)
+                        )
                     if attempt == 1 or attempt % 10 == 0:
-                        self._log(logging.INFO, "轮询 #%d 未命中（本页 %d 趟车）", attempt, len(tickets))
+                        self._log(logging.INFO, "轮询 #%d 未命中（%s）", attempt, scope_text)
                     # 开售前待命查询只用于覆盖临界时刻，不消耗 max_retry 次数。
                     if (
                         self.mode == MODE_SALE and self._sale_epoch is not None
@@ -479,30 +514,39 @@ class AccountRunner:
                     delay = self._poll_delay()
                 else:
                     count = int(hit.get("seats", {}).get(seat, 0) or 0)
-                    self._emit_status(
-                        "命中余票",
-                        "%s %s %s，余票%s"
-                        % (
-                            hit.get("train_code"), hit.get("start_time"), seat,
-                            "有" if count >= 999 else count,
-                        ),
+                    count_text = "有" if count >= 999 else count
+                    route_label = (
+                        matched_route.label if matched_route is not None
+                        else "%s→%s" % (self.target.from_station, self.target.to_station)
                     )
-                    signature = (hit.get("train_code"), hit.get("start_time"), seat)
+                    route_changed = bool(
+                        matched_route is not None and (
+                            matched_route.from_code != self.target.from_code
+                            or matched_route.to_code != self.target.to_code
+                        )
+                    )
+                    hit_detail = "%s %s %s，余票%s" % (
+                        hit.get("train_code"), hit.get("start_time"), seat, count_text,
+                    )
+                    if route_changed:
+                        hit_detail = "实际 %s · %s" % (route_label, hit_detail)
+                    self._emit_status(
+                        "命中余票", hit_detail,
+                    )
+                    signature = (hit.get("train_code"), hit.get("start_time"), seat, route_label)
                     now = time.monotonic()
                     if signature != last_hit_key or now - last_hit_notice >= self.policy.hit_notice_interval:
                         self._log(
-                            logging.INFO, "命中 %s 开车 %s %s 余票 %s",
-                            hit.get("train_code"), hit.get("start_time"), seat,
-                            "有" if count >= 999 else count,
+                            logging.INFO, "命中 %s（%s）开车 %s %s 余票 %s",
+                            hit.get("train_code"), route_label, hit.get("start_time"), seat, count_text,
                         )
                         self.notifier.send(
                             "12306 有余票",
-                            "%s -> %s %s\n%s 开车 %s %s 余票 %s"
+                            "%s%s %s\n%s 开车 %s %s 余票 %s"
                             % (
-                                self.target.from_station, self.target.to_station,
+                                route_label, "（备选站点）" if route_changed else "",
                                 self.target.train_date, hit.get("train_code"),
-                                hit.get("start_time"), seat,
-                                "有" if count >= 999 else count,
+                                hit.get("start_time"), seat, count_text,
                             ),
                         )
                         last_hit_key = signature
@@ -517,7 +561,7 @@ class AccountRunner:
                             self._log(logging.INFO, "另一账号正在确认或核对订单，本账号暂不提交")
                             delay = self._poll_delay()
                         else:
-                            outcome = self._execute_order(sess, hit, seat)
+                            outcome = self._execute_order(sess, hit, seat, route=matched_route)
                             if outcome.kind == OUTCOME_RETRYABLE:
                                 delay = self._poll_delay()
                             elif outcome.kind == OUTCOME_ORDERED:
@@ -726,7 +770,17 @@ class AccountRunner:
 
     # ---------------- 下单状态机 ----------------
 
-    def _execute_order(self, sess, hit: dict, seat: str) -> RunOutcome:
+    def _execute_order(
+        self, sess, hit: dict, seat: str, route: Optional[RouteOption] = None
+    ) -> RunOutcome:
+        effective_route = route or RouteOption(
+            self.target.from_station, self.target.to_station,
+            self.target.from_code, self.target.to_code,
+        )
+        route_changed = (
+            effective_route.from_code != self.target.from_code
+            or effective_route.to_code != self.target.to_code
+        )
         run_id = self.journal.create_run(
             self.account, self.target.scope_key, self.mode,
             train_code=str(hit.get("train_code") or ""), seat=seat,
@@ -734,6 +788,14 @@ class AccountRunner:
         deadline = time.monotonic() + self.policy.order_deadline
         baseline: Optional[set[str]] = None
         self._emit_status("准备订单", "获取未完成订单基线")
+        if route_changed:
+            self._log(
+                logging.WARNING,
+                "使用受控站点替换：请求 %s→%s，实际按 %s→%s 下单（车次 %s）",
+                self.target.from_station, self.target.to_station,
+                effective_route.from_station, effective_route.to_station,
+                hit.get("train_code") or "",
+            )
 
         # 基线要在任何可能产生订单的请求之前获取；获取失败时记录为“基线未知”，
         # 一旦发生不确定结果就只做人工核对，不自动推断订单存在或不存在。
@@ -757,7 +819,8 @@ class AccountRunner:
             self._emit_status("准备订单", "提交订单请求")
             self._log(logging.INFO, "submitOrderRequest")
             submit_request(sess, hit, self.target.train_date,
-                           self.target.from_station, self.target.to_station, waitlist=False)
+                           effective_route.from_station, effective_route.to_station,
+                           waitlist=False)
             self.journal.update(run_id, PHASE_SUBMITTED)
 
             self._ensure_deadline(deadline, "初始化订单前")
@@ -853,7 +916,9 @@ class AccountRunner:
                     logging.ERROR, "确认占座结果不明确（%s），停止自动重试并核对未完成订单",
                     redact_text(exc.__class__.__name__),
                 )
-                return self._reconcile_inline(sess, run_id, baseline, str(exc))
+                return self._reconcile_inline(
+                    sess, run_id, baseline, str(exc), route=effective_route
+                )
 
             try:
                 self.journal.update(run_id, PHASE_WAIT_ORDER)
@@ -872,7 +937,9 @@ class AccountRunner:
                 self.gate.mark_unknown(self.account)
                 self._mark_unknown(run_id, "等待分配超时: %s" % redact_text(exc))
                 self._log(logging.WARNING, "等待分配超时，查询未完成订单核对结果")
-                return self._reconcile_inline(sess, run_id, baseline, str(exc))
+                return self._reconcile_inline(
+                    sess, run_id, baseline, str(exc), route=effective_route
+                )
             except Exception as exc:
                 self.gate.mark_unknown(self.account)
                 self._mark_unknown(run_id, "等待分配时异常: %s" % redact_text(exc))
@@ -880,13 +947,22 @@ class AccountRunner:
                     logging.ERROR, "确认后状态查询异常（%s），转入人工核对流程",
                     redact_text(exc.__class__.__name__),
                 )
-                return self._reconcile_inline(sess, run_id, baseline, str(exc))
+                return self._reconcile_inline(
+                    sess, run_id, baseline, str(exc), route=effective_route
+                )
 
             ids = (str(oid),)
             self._record_ordered(run_id, list(ids), "")
-            self._log(logging.INFO, "下单成功，订单号 %s；请在30分钟内完成支付", ids[0])
-            self._emit_status("已下单", "订单号 %s；请 30 分钟内支付" % ids[0])
-            self._notify_order_success(list(ids), reconciled=False)
+            self._log(
+                logging.INFO, "下单成功，订单号 %s；实际到发站 %s→%s；请在30分钟内完成支付",
+                ids[0], effective_route.from_station, effective_route.to_station,
+            )
+            self._emit_status(
+                "已下单",
+                "订单号 %s；实际 %s→%s；请 30 分钟内支付"
+                % (ids[0], effective_route.from_station, effective_route.to_station),
+            )
+            self._notify_order_success(list(ids), reconciled=False, route=effective_route)
             return RunOutcome(OUTCOME_ORDERED, order_ids=ids, run_id=run_id)
         finally:
             if critical_held:
@@ -904,8 +980,10 @@ class AccountRunner:
         except Exception as exc:
             self._log(logging.ERROR, "写入失败状态失败：%s", redact_text(exc))
 
-    def _reconcile_inline(self, sess, run_id: int, baseline: Optional[set[str]],
-                          reason: str) -> RunOutcome:
+    def _reconcile_inline(
+        self, sess, run_id: int, baseline: Optional[set[str]],
+        reason: str, route: Optional[RouteOption] = None,
+    ) -> RunOutcome:
         self._emit_status("核对订单", "查询未完成订单，确认是否已生成订单")
         if baseline is None:
             self._log(
@@ -932,7 +1010,7 @@ class AccountRunner:
         if new_ids:
             self._record_ordered(run_id, new_ids, "自动核对到新订单")
             self._log(logging.INFO, "未完成订单核对到新订单：%s", ", ".join(new_ids))
-            self._notify_order_success(new_ids, reconciled=True)
+            self._notify_order_success(new_ids, reconciled=True, route=route)
             return RunOutcome(
                 OUTCOME_ORDERED, order_ids=tuple(new_ids), run_id=run_id,
                 reconciled=True, message="从未完成订单核对到订单",
@@ -947,10 +1025,17 @@ class AccountRunner:
             message="下单结果仍不明确，请在12306核对后人工解除",
         )
 
-    def _notify_order_success(self, order_ids: list[str], *, reconciled: bool) -> None:
+    def _notify_order_success(
+        self, order_ids: list[str], *, reconciled: bool,
+        route: Optional[RouteOption] = None,
+    ) -> None:
         prefix = "核对到已有订单" if reconciled else "已锁定座位"
-        route = "%s→%s %s，%s" % (
+        effective_route = route or RouteOption(
             self.target.from_station, self.target.to_station,
+            self.target.from_code, self.target.to_code,
+        )
+        route = "%s→%s %s，%s" % (
+            effective_route.from_station, effective_route.to_station,
             self.target.train_date, route_train_text(self.target),
         )
         orders_text = ", ".join(order_ids)

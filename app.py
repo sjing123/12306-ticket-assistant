@@ -36,14 +36,22 @@ from login_qr import (
 from logging_utils import account_prefix, configure_logging, redact_text
 from notify import AsyncNotifier
 from query import (
-    discover_query_path, list_candidates, query, train_type_key,
+    discover_query_path, list_candidates, query, ticket_matches_route, train_type_key,
 )
 from session import RailSession
-from settings import read_notify_config
+from settings import read_notify_config, read_station_aliases_config
 from server_clock import format_china_time, parse_china_datetime, sale_start_datetime
 from state import OrderJournal
 from station import code_of, load_stations
+from station_rules import StationAliasRules, station_choices
 from runtime_paths import app_dir, resource_dir
+from ui_kit import (
+    AMBER, AMBER_DARK, AMBER_SOFT, BG, BORDER, Card, GREEN, GREEN_DARK,
+    GREEN_SOFT, INPUT_BORDER, LogoMark, MUTED, NAVY, NavItem, PRIMARY,
+    PRIMARY_DARK, PRIMARY_HOVER, PRIMARY_SOFT, RED, RED_DARK, RED_SOFT,
+    ROW_BG, SIDEBAR, SIDEBAR_LINE, SIDEBAR_MUTED, SURFACE, SURFACE_ALT,
+    TEXT, TEXT_SECONDARY,
+)
 
 HERE = app_dir()
 RESOURCE_DIR = resource_dir()
@@ -51,13 +59,8 @@ CONFIG_FILE = os.path.join(HERE, "config.yaml")
 LOG_DIR = os.path.join(HERE, "cache", "logs")
 PREF_FILE = os.path.join(HERE, "cache", "ui_preferences.json")
 
-BG = "#eef2f7"
-CARD = "#ffffff"
-NAVY = "#123a63"
-PRIMARY = "#2563eb"
-MUTED = "#64748b"
-GREEN = "#0f766e"
-RED = "#b91c1c"
+CARD = SURFACE
+STATION_ALIAS_RULES = read_station_aliases_config(CONFIG_FILE)
 
 TICKET_OPTIONS = ["成人票", "学生票", "按账号原票种"]
 SORT_LABEL_TO_CODE = {label: code for code, label in TRAIN_SORT_LABELS.items()}
@@ -285,7 +288,7 @@ def _target_binding_summary(snapshot: dict) -> str:
     return " ".join(parts)
 
 
-def _build_target(snapshot: dict, stations: dict, mode: str):
+def _build_target(snapshot: dict, stations: dict, mode: str, alias_rules=None):
     """从界面或账号绑定快照构建 TripTarget；不直接依赖 Tk 控件。"""
     if not isinstance(snapshot, dict):
         raise ValueError("行程配置格式无效")
@@ -294,11 +297,18 @@ def _build_target(snapshot: dict, stations: dict, mode: str):
     date_text = str(snapshot.get("train_date") or "").strip()
     if not frm or not to:
         raise ValueError("请填写出发站和到达站")
+    rules = alias_rules or STATION_ALIAS_RULES
     try:
-        from_code = code_of(frm, stations)
-        to_code = code_of(to, stations)
+        from_options = station_choices(
+            frm, "departure", rules, lambda name: code_of(name, stations)
+        )
+        to_options = station_choices(
+            to, "arrival", rules, lambda name: code_of(name, stations)
+        )
     except KeyError as exc:
         raise ValueError(str(exc))
+    from_code = from_options[0][1]
+    to_code = to_options[0][1]
     if from_code == to_code:
         raise ValueError("出发站与到达站相同")
     try:
@@ -405,6 +415,7 @@ def _build_target(snapshot: dict, stations: dict, mode: str):
     target = TripTarget(
         from_station=frm, to_station=to, from_code=from_code, to_code=to_code,
         train_date=date_text, trains=trains, seats=tuple(seats),
+        from_options=from_options, to_options=to_options,
         passengers=passengers,
         ticket_type=None, passenger_ticket_types=tuple(passenger_types),
         exclude_trains=exclude_trains, train_types=train_types, sort_by=sort_by,
@@ -538,9 +549,16 @@ class TimeRangePicker(ttk.Frame):
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("12306 智能选票助手")
-        self.geometry("1180x850")
-        self.minsize(1080, 760)
+        self.title("12306 选票助手")
+        screen_w = self.winfo_screenwidth()
+        screen_h = self.winfo_screenheight()
+        win_w = min(1220, max(980, screen_w - 80))
+        win_h = min(840, max(700, screen_h - 120))
+        self.geometry(
+            "%dx%d+%d+%d"
+            % (win_w, win_h, max(0, (screen_w - win_w) // 2), max(0, (screen_h - win_h) // 2))
+        )
+        self.minsize(min(1180, win_w), min(700, win_h))
         self.configure(bg=BG)
         self.prefs = load_ui_preferences()
 
@@ -588,6 +606,25 @@ class App(tk.Tk):
                 self.account_targets.pop(name, None)
         self.account_vars = {name: tk.BooleanVar(value=True) for name, _ in self.accounts}
         self.selected_seats = list(self.prefs["seats"])
+        self.station_alias_rules = read_station_aliases_config(CONFIG_FILE)
+        self.interval_var = tk.StringVar(value=str(self.prefs["interval"]))
+        self.success_policy_var = tk.StringVar(
+            value=SUCCESS_POLICY_LABELS.get(
+                self.prefs.get("success_policy", SUCCESS_STOP_GROUP),
+                SUCCESS_POLICY_LABELS[SUCCESS_STOP_GROUP],
+            )
+        )
+        self.max_orders_var = tk.StringVar(value=str(self.prefs.get("max_orders", 0)))
+        self.login_var = tk.StringVar(value="登录态：未检查")
+        self.state_var = tk.StringVar(value="就绪：设置选票条件后，可先查询可选票")
+        self.page_title_var = tk.StringVar(value="行程与车次")
+        self.page_subtitle_var = tk.StringVar(value="")
+        self.account_chip_var = tk.StringVar(value="账号未检查")
+        self.dock_summary_var = tk.StringVar(value="")
+        self.tip_var = tk.StringVar(value="")
+        self.nav_items: dict[str, NavItem] = {}
+        self._pages: dict[str, tk.Frame] = {}
+        self._current_page = ""
 
         self._configure_styles()
         self.sale_cfg = {
@@ -613,253 +650,757 @@ class App(tk.Tk):
         except tk.TclError:
             pass
         base_font = ("Microsoft YaHei UI", 10)
-        style.configure(".", font=base_font, background=BG, foreground="#1e293b")
+        bold_font = ("Microsoft YaHei UI", 10, "bold")
+        small_font = ("Microsoft YaHei UI", 9)
+        style.configure(".", font=base_font, background=BG, foreground=TEXT)
         style.configure("TFrame", background=BG)
-        style.configure("Card.TFrame", background=CARD)
-        style.configure("TLabel", background=BG, foreground="#1e293b")
-        style.configure("Card.TLabel", background=CARD, foreground="#1e293b")
-        style.configure("Muted.TLabel", background=CARD, foreground=MUTED)
-        style.configure("Status.TLabel", background=CARD, foreground=GREEN,
-                        font=("Microsoft YaHei UI", 10, "bold"))
-        style.configure("TLabelframe", background=CARD, bordercolor="#d7e0ec",
-                        relief="solid", borderwidth=1)
-        style.configure("TLabelframe.Label", background=CARD, foreground=NAVY,
-                        font=("Microsoft YaHei UI", 10, "bold"))
-        style.configure("TButton", padding=(10, 6), background="#e7eef8",
-                        foreground=NAVY, borderwidth=0)
-        style.map("TButton",
-                  background=[("active", "#d8e5f7"), ("disabled", "#f1f5f9")],
-                  foreground=[("disabled", "#94a3b8")])
-        style.configure("Accent.TButton", padding=(12, 7), background=PRIMARY,
-                        foreground="white", font=("Microsoft YaHei UI", 10, "bold"))
-        style.map("Accent.TButton",
-                  background=[("active", "#1d4ed8"), ("disabled", "#93c5fd")])
-        style.configure("Success.TButton", padding=(12, 7), background=GREEN,
-                        foreground="white", font=("Microsoft YaHei UI", 10, "bold"))
-        style.map("Success.TButton",
-                  background=[("active", "#115e59"), ("disabled", "#99f6e4")])
-        style.configure("Sale.TButton", padding=(12, 7), background="#d97706",
-                        foreground="white", font=("Microsoft YaHei UI", 10, "bold"))
-        style.map("Sale.TButton",
-                  background=[("active", "#b45309"), ("disabled", "#fcd34d")])
-        style.configure("Danger.TButton", padding=(10, 6), background="#fee2e2",
-                        foreground=RED)
-        style.map("Danger.TButton",
-                  background=[("active", "#fecaca"), ("disabled", "#f8fafc")],
-                  foreground=[("disabled", "#94a3b8")])
-        style.configure("TCheckbutton", background=CARD)
-        style.configure("TRadiobutton", background=CARD)
-        style.configure("TEntry", fieldbackground="white", padding=4)
-        style.configure("TCombobox", padding=4)
-        style.configure("TSpinbox", padding=4)
-        style.configure("Treeview", rowheight=28, background="white",
-                        fieldbackground="white", foreground="#0f172a")
-        style.configure("Treeview.Heading", background="#e2e8f0",
-                        foreground=NAVY, font=("Microsoft YaHei UI", 10, "bold"))
-        style.map("Treeview", background=[("selected", "#bfdbfe")],
-                  foreground=[("selected", "#0f172a")])
+        style.configure("Card.TFrame", background=SURFACE)
+        style.configure("TLabel", background=BG, foreground=TEXT)
+        style.configure("Card.TLabel", background=SURFACE, foreground=TEXT)
+        style.configure("Muted.TLabel", background=SURFACE, foreground=MUTED)
+        style.configure("Status.TLabel", background=SURFACE, foreground=GREEN, font=bold_font)
+        style.configure(
+            "TLabelframe", background=SURFACE, bordercolor=BORDER,
+            relief="solid", borderwidth=1, lightcolor=BORDER, darkcolor=BORDER,
+        )
+        style.configure(
+            "TLabelframe.Label", background=SURFACE, foreground=TEXT, font=bold_font,
+        )
+        style.configure(
+            "TButton", padding=(12, 8), background="#EEF2F7", foreground=TEXT_SECONDARY,
+            borderwidth=0, focusthickness=0, relief="flat", font=base_font,
+        )
+        style.map(
+            "TButton",
+            background=[("active", "#E2E8F0"), ("disabled", "#F1F5F9")],
+            foreground=[("disabled", "#94A3B8")],
+        )
+        style.configure(
+            "Accent.TButton", padding=(14, 8), background=PRIMARY,
+            foreground="white", borderwidth=0, focusthickness=0, font=bold_font,
+        )
+        style.map(
+            "Accent.TButton",
+            background=[("active", PRIMARY_HOVER), ("disabled", "#BFDBFE")],
+            foreground=[("disabled", "#EFF6FF")],
+        )
+        style.configure(
+            "Success.TButton", padding=(14, 8), background=GREEN,
+            foreground="white", borderwidth=0, focusthickness=0, font=bold_font,
+        )
+        style.map(
+            "Success.TButton",
+            background=[("active", GREEN_DARK), ("disabled", "#A7F3D0")],
+            foreground=[("disabled", "#ECFDF5")],
+        )
+        style.configure(
+            "Sale.TButton", padding=(14, 8), background=AMBER,
+            foreground="white", borderwidth=0, focusthickness=0, font=bold_font,
+        )
+        style.map(
+            "Sale.TButton",
+            background=[("active", AMBER_DARK), ("disabled", "#FDE68A")],
+            foreground=[("disabled", "#FFFBEB")],
+        )
+        style.configure(
+            "Danger.TButton", padding=(10, 8), background=RED_SOFT,
+            foreground=RED_DARK, borderwidth=0, focusthickness=0, font=bold_font,
+        )
+        style.map(
+            "Danger.TButton",
+            background=[("active", "#FEE2E2"), ("disabled", "#F8FAFC")],
+            foreground=[("disabled", "#94A3B8")],
+        )
+        style.configure(
+            "Soft.TButton", padding=(10, 8), background=PRIMARY_SOFT,
+            foreground=PRIMARY_DARK, borderwidth=0, focusthickness=0, font=bold_font,
+        )
+        style.map(
+            "Soft.TButton",
+            background=[("active", "#DBEAFE"), ("disabled", "#F1F5F9")],
+            foreground=[("disabled", "#94A3B8")],
+        )
+        style.configure(
+            "Ghost.TButton", padding=(10, 8), background="#F1F5F9",
+            foreground=TEXT_SECONDARY, borderwidth=0, focusthickness=0, font=bold_font,
+        )
+        style.map(
+            "Ghost.TButton",
+            background=[("active", "#E2E8F0"), ("disabled", "#F8FAFC")],
+            foreground=[("disabled", "#94A3B8")],
+        )
+        style.configure(
+            "Warm.TButton", padding=(10, 8), background=AMBER_SOFT,
+            foreground=AMBER_DARK, borderwidth=0, focusthickness=0, font=bold_font,
+        )
+        style.map(
+            "Warm.TButton",
+            background=[("active", "#FFEDD5"), ("disabled", "#F8FAFC")],
+            foreground=[("disabled", "#94A3B8")],
+        )
+        for name, background, foreground, hover in (
+            ("Small.TButton", "#F1F5F9", TEXT_SECONDARY, "#E2E8F0"),
+            ("SmallAccent.TButton", PRIMARY_SOFT, PRIMARY_DARK, "#DBEAFE"),
+            ("SmallWarm.TButton", AMBER_SOFT, AMBER_DARK, "#FFEDD5"),
+            ("SmallDanger.TButton", RED_SOFT, RED_DARK, "#FEE2E2"),
+        ):
+            style.configure(
+                name, padding=(9, 5), background=background, foreground=foreground,
+                borderwidth=0, focusthickness=0, font=small_font,
+            )
+            style.map(
+                name,
+                background=[("active", hover), ("disabled", "#F8FAFC")],
+                foreground=[("disabled", "#94A3B8")],
+            )
+        style.configure("TCheckbutton", background=SURFACE, font=base_font)
+        style.map("TCheckbutton", background=[("active", SURFACE)])
+        style.configure("TRadiobutton", background=SURFACE, font=base_font)
+        style.map("TRadiobutton", background=[("active", SURFACE)])
+        style.configure("Row.TCheckbutton", background=ROW_BG, font=base_font, foreground=TEXT)
+        style.map("Row.TCheckbutton", background=[("active", ROW_BG)])
+        style.configure(
+            "Account.TCheckbutton", background=ROW_BG, foreground=TEXT, font=bold_font,
+        )
+        style.map("Account.TCheckbutton", background=[("active", ROW_BG)])
+        style.configure("Row.TLabel", background=ROW_BG, foreground=TEXT, font=base_font)
+        style.configure("RowMuted.TLabel", background=ROW_BG, foreground=MUTED, font=small_font)
+        style.configure(
+            "TEntry", fieldbackground="white", foreground=TEXT, bordercolor=INPUT_BORDER,
+            lightcolor=INPUT_BORDER, darkcolor=INPUT_BORDER, padding=(8, 6),
+            insertcolor=TEXT, borderwidth=1,
+        )
+        style.map(
+            "TEntry",
+            bordercolor=[("focus", PRIMARY), ("disabled", BORDER)],
+            lightcolor=[("focus", PRIMARY), ("disabled", BORDER)],
+            darkcolor=[("focus", PRIMARY), ("disabled", BORDER)],
+            fieldbackground=[("disabled", "#F8FAFC")],
+        )
+        style.configure(
+            "TCombobox", fieldbackground="white", background="#F1F5F9",
+            foreground=TEXT, arrowcolor=TEXT_SECONDARY, bordercolor=INPUT_BORDER,
+            lightcolor=INPUT_BORDER, darkcolor=INPUT_BORDER, padding=(8, 6),
+            arrowsize=13, borderwidth=1,
+        )
+        style.map(
+            "TCombobox",
+            fieldbackground=[("readonly", "white"), ("disabled", "#F8FAFC")],
+            foreground=[("disabled", "#94A3B8")],
+            selectbackground=[("readonly", "white")],
+            selectforeground=[("readonly", TEXT)],
+            bordercolor=[("focus", PRIMARY), ("disabled", BORDER)],
+            lightcolor=[("focus", PRIMARY), ("disabled", BORDER)],
+            darkcolor=[("focus", PRIMARY), ("disabled", BORDER)],
+            arrowcolor=[("disabled", "#CBD5E1")],
+        )
+        style.configure(
+            "TSpinbox", fieldbackground="white", foreground=TEXT, background="#F1F5F9",
+            arrowcolor=TEXT_SECONDARY, bordercolor=INPUT_BORDER, lightcolor=INPUT_BORDER,
+            darkcolor=INPUT_BORDER, padding=(8, 6), arrowsize=12, borderwidth=1,
+        )
+        style.map(
+            "TSpinbox",
+            fieldbackground=[("disabled", "#F8FAFC")],
+            bordercolor=[("focus", PRIMARY), ("disabled", BORDER)],
+            lightcolor=[("focus", PRIMARY), ("disabled", BORDER)],
+            darkcolor=[("focus", PRIMARY), ("disabled", BORDER)],
+        )
+        style.configure(
+            "Vertical.TScrollbar", background="#E2E8F0", troughcolor=SURFACE_ALT,
+            bordercolor=SURFACE_ALT, arrowcolor=MUTED, lightcolor="#E2E8F0",
+            darkcolor="#E2E8F0", relief="flat", borderwidth=0, arrowsize=12,
+        )
+        style.map("Vertical.TScrollbar", background=[("active", "#CBD5E1")])
+        style.configure(
+            "Treeview", rowheight=34, background="white", fieldbackground="white",
+            foreground=TEXT, borderwidth=0, relief="flat", font=base_font,
+        )
+        style.configure(
+            "Treeview.Heading", background="#F8FAFC", foreground=MUTED,
+            relief="flat", borderwidth=0, padding=(8, 9), font=small_font,
+        )
+        style.map(
+            "Treeview",
+            background=[("selected", "#DBEAFE")],
+            foreground=[("selected", TEXT)],
+        )
+        style.map("Treeview.Heading", background=[("active", "#F1F5F9")])
 
     def _build_ui(self):
+        self.sidebar = tk.Frame(self, bg=SIDEBAR, width=228)
+        self.sidebar.pack(side="left", fill="y")
+        self.sidebar.pack_propagate(False)
+        self._build_sidebar()
+
+        self.main = tk.Frame(self, bg=BG)
+        self.main.pack(side="left", fill="both", expand=True)
         self._build_header()
-        self._build_account_bar()
         self._build_action_bar()
-        self.notebook = ttk.Notebook(self)
-        self.notebook.pack(fill="both", expand=True, padx=12, pady=(0, 10))
-        self.tab_trip = ttk.Frame(self.notebook, style="Card.TFrame", padding=14)
-        self.tab_people = ttk.Frame(self.notebook, style="Card.TFrame", padding=14)
-        self.tab_log = ttk.Frame(self.notebook, style="Card.TFrame", padding=10)
-        self.tab_tasks = ttk.Frame(self.notebook, style="Card.TFrame", padding=10)
-        self.notebook.add(self.tab_trip, text="  ① 行程与选票条件  ")
-        self.notebook.add(self.tab_people, text="  ② 席别优先级与乘车人  ")
-        self.notebook.add(self.tab_log, text="  ③ 运行日志  ")
-        self.notebook.add(self.tab_tasks, text="  ④ 任务状态  ")
+
+        self.page_host = tk.Frame(self.main, bg=BG)
+        self.page_host.pack(fill="both", expand=True, padx=24, pady=(10, 4))
+        self.page_host.grid_rowconfigure(0, weight=1)
+        self.page_host.grid_columnconfigure(0, weight=1)
+        for key in ("trip", "people", "tasks", "log", "accounts"):
+            page = tk.Frame(self.page_host, bg=BG)
+            page.grid(row=0, column=0, sticky="nsew")
+            self._pages[key] = page
+        self.tab_trip = self._pages["trip"]
+        self.tab_people = self._pages["people"]
+        self.tab_tasks = self._pages["tasks"]
+        self.tab_log = self._pages["log"]
+        self.tab_accounts = self._pages["accounts"]
         self._build_trip_tab()
         self._build_people_tab()
-        self._build_log_tab()
         self._build_tasks_tab()
+        self._build_log_tab()
+        self._build_accounts_tab()
         self._render_accounts()
         self._render_seat_list()
         self._render_contacts([])
+        self._bind_dock_summary_traces()
+        self._update_dock_summary()
+        self._show_page("trip")
+
+    def _build_sidebar(self):
+        brand = tk.Frame(self.sidebar, bg=SIDEBAR)
+        brand.pack(fill="x", padx=16, pady=(20, 18))
+        LogoMark(brand).pack(side="left")
+        brand_text = tk.Frame(brand, bg=SIDEBAR)
+        brand_text.pack(side="left", padx=(10, 0))
+        tk.Label(
+            brand_text, text="12306 选票助手", bg=SIDEBAR, fg="white",
+            font=("Microsoft YaHei UI", 13, "bold"),
+        ).pack(anchor="w")
+        tk.Label(
+            brand_text, text="余票监控 · 优选车次", bg=SIDEBAR, fg=SIDEBAR_MUTED,
+            font=("Microsoft YaHei UI", 8),
+        ).pack(anchor="w", pady=(3, 0))
+
+        tk.Label(
+            self.sidebar, text="购票准备", bg=SIDEBAR, fg="#7E9BBD",
+            font=("Microsoft YaHei UI", 8, "bold"),
+        ).pack(anchor="w", padx=22, pady=(4, 6))
+        for key, badge, title in (
+            ("trip", "01", "行程与车次"),
+            ("people", "02", "席别与乘车人"),
+            ("tasks", "03", "任务进度"),
+            ("log", "04", "运行日志"),
+        ):
+            item = NavItem(
+                self.sidebar, badge, title,
+                command=lambda page_key=key: self._show_page(page_key),
+            )
+            item.pack(fill="x", padx=8, pady=2)
+            self.nav_items[key] = item
+
+        tk.Frame(self.sidebar, bg=SIDEBAR_LINE, height=1).pack(
+            fill="x", padx=18, pady=(14, 12),
+        )
+        tk.Label(
+            self.sidebar, text="账号与偏好", bg=SIDEBAR, fg="#7E9BBD",
+            font=("Microsoft YaHei UI", 8, "bold"),
+        ).pack(anchor="w", padx=22, pady=(0, 6))
+        account_item = NavItem(
+            self.sidebar, "05", "账号与登录",
+            command=lambda: self._show_page("accounts"),
+        )
+        account_item.pack(fill="x", padx=8, pady=2)
+        self.nav_items["accounts"] = account_item
+
+        bottom = tk.Frame(self.sidebar, bg=SIDEBAR)
+        bottom.pack(side="bottom", fill="x", padx=16, pady=(8, 14))
+        tip = tk.Frame(
+            bottom, bg="#153556", highlightbackground=SIDEBAR_LINE, highlightthickness=1,
+        )
+        tip.pack(fill="x", pady=(0, 10))
+        tk.Label(
+            tip, text="小提示", bg="#153556", fg="#93C5FD",
+            font=("Microsoft YaHei UI", 8, "bold"),
+        ).pack(anchor="w", padx=12, pady=(10, 4))
+        tk.Label(
+            tip, textvariable=self.tip_var, bg="#153556", fg="#D6E4F7",
+            font=("Microsoft YaHei UI", 8), wraplength=168, justify="left",
+        ).pack(anchor="w", padx=12, pady=(0, 10))
+        tk.Label(
+            bottom, text="本地运行 · 登录信息仅保存在本机", bg=SIDEBAR, fg=SIDEBAR_MUTED,
+            font=("Microsoft YaHei UI", 8),
+        ).pack(anchor="w")
 
     def _build_header(self):
-        header = tk.Frame(self, bg=NAVY, height=66)
+        header = tk.Frame(self.main, bg=SURFACE, height=68)
         header.pack(fill="x")
         header.pack_propagate(False)
-        left = tk.Frame(header, bg=NAVY)
-        left.pack(side="left", padx=18, pady=9)
-        tk.Label(left, text="12306 智能选票助手", bg=NAVY, fg="white",
-                 font=("Microsoft YaHei UI", 18, "bold")).pack(side="left")
-        tk.Label(left, text="  余票监控 · 自主选票 · 安全下单", bg=NAVY,
-                 fg="#bfdbfe", font=("Microsoft YaHei UI", 10)).pack(side="left", padx=(8, 0), pady=(7, 0))
-        tk.Label(header, text="先选所需，再自动守候", bg=NAVY, fg="#dbeafe",
-                 font=("Microsoft YaHei UI", 10)).pack(side="right", padx=18)
+        left = tk.Frame(header, bg=SURFACE)
+        left.pack(side="left", padx=(24, 0), pady=8)
+        tk.Label(
+            left, textvariable=self.page_title_var, bg=SURFACE, fg=TEXT,
+            font=("Microsoft YaHei UI", 16, "bold"),
+        ).pack(anchor="w")
+        tk.Label(
+            left, textvariable=self.page_subtitle_var, bg=SURFACE, fg=MUTED,
+            font=("Microsoft YaHei UI", 9),
+        ).pack(anchor="w", pady=(2, 0))
 
-    def _build_account_bar(self):
-        frame = ttk.LabelFrame(self, text="账号 · 扫码登录与登录态", padding=(10, 6))
-        frame.pack(fill="x", padx=12, pady=8)
-        row = ttk.Frame(frame, style="Card.TFrame")
-        row.pack(fill="x", pady=(0, 4))
-        self.qr_btn = ttk.Button(row, text="扫码登录 / 刷新账号", command=self.open_qr_dialog)
-        self.qr_btn.pack(side="left")
-        self.login_btn = ttk.Button(row, text="检查登录并读取联系人", command=self.check_login)
-        self.login_btn.pack(side="left", padx=6)
-        self.manage_btn = ttk.Button(row, text="管理本地账号", command=self.open_account_manager)
-        self.manage_btn.pack(side="left")
-        self.login_var = tk.StringVar(value="登录态：未检查")
-        ttk.Label(row, textvariable=self.login_var, style="Card.TLabel").pack(side="left", padx=10)
-        ttk.Label(row, text="每个 12306 账号仅绑定一个本地账号 · Cookie 本机 DPAPI 加密",
-                  style="Muted.TLabel").pack(side="right")
-        self.account_inner = ttk.Frame(frame, style="Card.TFrame")
-        self.account_inner.pack(fill="x")
+        right = tk.Frame(header, bg=SURFACE)
+        right.pack(side="right", padx=(0, 22))
+        self.qr_btn = ttk.Button(
+            right, text="扫码登录", command=self.open_qr_dialog, style="Accent.TButton",
+        )
+        self.qr_btn.pack(side="right", padx=(8, 0))
+        self.login_btn = ttk.Button(
+            right, text="检查登录", command=self.check_login, style="Soft.TButton",
+        )
+        self.login_btn.pack(side="right", padx=(8, 0))
+        self.account_chip = tk.Label(
+            right, textvariable=self.account_chip_var, bg="#F1F5F9", fg=TEXT_SECONDARY,
+            padx=12, pady=6, font=("Microsoft YaHei UI", 9, "bold"),
+        )
+        self.account_chip.pack(side="right")
+        tk.Frame(self.main, bg=BORDER, height=1).pack(fill="x")
+        self.login_var.trace_add("write", self._sync_login_chip)
+        self._sync_login_chip()
 
     def _build_action_bar(self):
-        bar = ttk.Frame(self)
-        bar.pack(side="bottom", fill="x", padx=12, pady=(0, 10))
-        card = tk.Frame(bar, bg=CARD, highlightbackground="#d7e0ec", highlightthickness=1)
+        self.dock_wrap = tk.Frame(self.main, bg=BG)
+        self.dock_wrap.pack(side="bottom", fill="x", padx=24, pady=(4, 10))
+        card = Card(self.dock_wrap, padding=(18, 10))
         card.pack(fill="x")
-        row = tk.Frame(card, bg=CARD)
-        row.pack(fill="x", padx=12, pady=8)
-        tk.Label(row, text="轮询间隔（秒）", bg=CARD, fg="#1e293b").pack(side="left")
-        self.interval_var = tk.StringVar(value=str(self.prefs["interval"]))
-        ttk.Spinbox(row, from_=3, to=60, textvariable=self.interval_var, width=6).pack(side="left", padx=(5, 12))
-        tk.Label(row, text="成功策略", bg=CARD, fg="#1e293b").pack(side="left")
-        self.success_policy_var = tk.StringVar(
-            value=SUCCESS_POLICY_LABELS.get(
-                self.prefs.get("success_policy", SUCCESS_STOP_GROUP),
-                SUCCESS_POLICY_LABELS[SUCCESS_STOP_GROUP],
+
+        actions = tk.Frame(card.body, bg=SURFACE)
+        actions.pack(side="right", padx=(12, 0))
+        self.preview_btn = ttk.Button(
+            actions, text="查询可选票", command=self.preview_tickets, style="Soft.TButton",
+        )
+        self.preview_btn.pack(side="left", padx=(0, 5))
+        self.watch_btn = ttk.Button(
+            actions, text="开始监控", command=lambda: self.start(MODE_WATCH),
+            style="Ghost.TButton",
+        )
+        self.watch_btn.pack(side="left", padx=(0, 5))
+        self.buy_btn = ttk.Button(
+            actions, text="开始抢票", command=lambda: self.start(MODE_BUY),
+            style="Success.TButton",
+        )
+        self.buy_btn.pack(side="left", padx=(0, 5))
+        self.sale_btn = ttk.Button(
+            actions, text="开售抢票", command=self.open_sale_mode, style="Warm.TButton",
+        )
+        self.sale_btn.pack(side="left", padx=(0, 5))
+        self.stop_btn = ttk.Button(
+            actions, text="停止", command=self.stop, style="Danger.TButton", state="disabled",
+        )
+        self.stop_btn.pack(side="left")
+
+        left = tk.Frame(card.body, bg=SURFACE)
+        left.pack(side="left", fill="both", expand=True)
+        self.state_chip = tk.Frame(left, bg=PRIMARY_SOFT)
+        self.state_chip.pack(anchor="w")
+        self.state_dot = tk.Label(
+            self.state_chip, text="●", bg=PRIMARY_SOFT, fg=PRIMARY,
+            font=("Microsoft YaHei UI", 7),
+        )
+        self.state_dot.pack(side="left", padx=(10, 4), pady=7)
+        self.state_label = tk.Label(
+            self.state_chip, textvariable=self.state_var, bg=PRIMARY_SOFT,
+            fg=PRIMARY_DARK, font=("Microsoft YaHei UI", 10, "bold"),
+            anchor="w", justify="left", wraplength=390,
+        )
+        self.state_label.pack(side="left", padx=(0, 10), pady=5)
+        tk.Label(
+            left, textvariable=self.dock_summary_var, bg=SURFACE, fg=MUTED,
+            font=("Microsoft YaHei UI", 9), anchor="w", justify="left", wraplength=430,
+            height=2,
+        ).pack(anchor="w", pady=(5, 0))
+        self.state_var.trace_add("write", self._sync_state_pill)
+        self._sync_state_pill()
+
+    def _sync_login_chip(self, *_args):
+        if not hasattr(self, "account_chip"):
+            return
+        text = self.login_var.get()
+        if "无账号" in text or "未添加" in text:
+            label, background, foreground = "未登录 · 先扫码", AMBER_SOFT, AMBER_DARK
+        elif "个账号有效" in text:
+            match = re.search(r"(\d+)\s*/\s*(\d+)", text)
+            if match:
+                valid, total = int(match.group(1)), int(match.group(2))
+                if valid > 0:
+                    label = "已登录 %d/%d" % (valid, total)
+                    background, foreground = GREEN_SOFT, GREEN_DARK
+                else:
+                    label, background, foreground = "登录已失效", RED_SOFT, RED_DARK
+            else:
+                label, background, foreground = text.replace("登录态：", ""), "#F1F5F9", TEXT_SECONDARY
+        elif "未检查" in text:
+            label, background, foreground = "账号未检查", "#F1F5F9", TEXT_SECONDARY
+        else:
+            label = text.replace("登录态：", "")
+            background, foreground = PRIMARY_SOFT, PRIMARY_DARK
+        self.account_chip_var.set(label)
+        self.account_chip.configure(bg=background, fg=foreground)
+
+    def _sync_state_pill(self, *_args):
+        if not hasattr(self, "state_label"):
+            return
+        text = self.state_var.get()
+        if any(word in text for word in (
+            "失败", "异常", "错误", "失效", "需调整", "需要调整", "未通过",
+        )):
+            background, foreground, dot = RED_SOFT, RED_DARK, RED
+        elif any(word in text for word in ("已锁定", "已下单", "成功", "通过")):
+            background, foreground, dot = GREEN_SOFT, GREEN_DARK, GREEN
+        elif any(word in text for word in ("已停止", "待核对", "达到上限", "已结束", "暂无", "待完善")):
+            background, foreground, dot = AMBER_SOFT, AMBER_DARK, AMBER
+        elif any(word in text for word in (
+            "运行中", "正在", "查询", "监控", "命中", "准备", "确认", "排队",
+            "冲刺", "待命", "检查", "开始",
+        )):
+            background, foreground, dot = PRIMARY_SOFT, PRIMARY_DARK, PRIMARY
+        else:
+            background, foreground, dot = "#F1F5F9", TEXT_SECONDARY, MUTED
+        self.state_chip.configure(bg=background)
+        self.state_dot.configure(bg=background, fg=dot)
+        self.state_label.configure(bg=background, fg=foreground)
+
+    def _bind_dock_summary_traces(self):
+        for variable in (
+            self.from_var, self.to_var, self.date_var, self.trains_var,
+            self.exclude_var, self.interval_var,
+        ):
+            variable.trace_add("write", self._update_dock_summary)
+
+    def _update_dock_summary(self, *_args):
+        try:
+            origin = self.from_var.get().strip() or "出发站"
+            destination = self.to_var.get().strip() or "到达站"
+            raw_date = self.date_var.get().strip()
+            try:
+                chosen = datetime.datetime.strptime(raw_date, "%Y-%m-%d").date()
+                date_text = chosen.strftime("%m-%d") + " 周" + "一二三四五六日"[chosen.weekday()]
+            except ValueError:
+                date_text = raw_date or "未选日期"
+            if self.selected_seats:
+                if len(self.selected_seats) == 1:
+                    seat_text = self.selected_seats[0] + "优先"
+                else:
+                    seat_text = " > ".join(self.selected_seats[:2])
+                    if len(self.selected_seats) > 2:
+                        seat_text += "…"
+            else:
+                seat_text = "未选席别"
+            codes = []
+            for code in _split_train_codes(self.trains_var.get()):
+                if code not in codes:
+                    codes.append(code)
+            if codes:
+                train_text = "、".join(codes[:2]) + ("…" if len(codes) > 2 else "") + "优先"
+            else:
+                train_text = "自动选车"
+            interval = self.interval_var.get().strip() or "4"
+            self.dock_summary_var.set(
+                "%s → %s · %s\n%s · %s · 每%s秒"
+                % (origin, destination, date_text, seat_text, train_text, interval)
             )
+        except (tk.TclError, AttributeError):
+            pass
+
+    def _update_station_rule_hint(self, *_args):
+        """在行程卡片明确显示当前生效的站点白名单，隐藏未列出的近似站名。"""
+        if not hasattr(self, "station_rule_hint_label"):
+            return
+        try:
+            origin = self.from_var.get().strip()
+            destination = self.to_var.get().strip()
+            rules = getattr(self, "station_alias_rules", STATION_ALIAS_RULES)
+            from_alts = rules.aliases_for("departure", origin) if origin else ()
+            to_alts = rules.aliases_for("arrival", destination) if destination else ()
+            if not from_alts and not to_alts:
+                self.station_rule_hint_var.set("")
+                self.station_rule_hint_label.pack_forget()
+                return
+            if from_alts:
+                from_text = "出发站允许 %s（原站优先）" % "、".join((origin,) + tuple(from_alts))
+            else:
+                from_text = "出发站严格限定 %s" % (origin or "填写值")
+            if to_alts:
+                to_text = "到达站允许 %s（原站优先）" % "、".join((destination,) + tuple(to_alts))
+            else:
+                to_text = "到达站严格限定 %s" % (destination or "填写值")
+            self.station_rule_hint_var.set(
+                "站点白名单：%s；%s。未列出的近似站名不会匹配。" % (from_text, to_text)
+            )
+            if not self.station_rule_hint_label.winfo_manager():
+                self.station_rule_hint_label.pack(
+                    fill="x", pady=(0, 10), before=self.trip_lower,
+                )
+        except (tk.TclError, AttributeError):
+            pass
+
+    def _swap_stations(self):
+        origin = self.from_var.get().strip()
+        destination = self.to_var.get().strip()
+        self.from_var.set(destination)
+        self.to_var.set(origin)
+        if not self._is_busy():
+            self.state_var.set("已交换出发站与到达站，请确认行程")
+
+    def _show_page(self, key: str):
+        page = self._pages.get(key)
+        if page is None:
+            return
+        page_meta = {
+            "trip": (
+                "行程与车次",
+                "先确定日期和路线；车次条件拿不准时可以留空，让系统按规则自动挑选。",
+                "优先车次和排除车次都可以留空。\n留空后，系统会按「排序方式」自动选车。",
+            ),
+            "people": (
+                "席别与乘车人",
+                "席别从上到下依次优先；勾选本次出行人，并可为每人分别选择票种。",
+                "席别越靠前越优先。\n例如二等座排在一等座前，系统会先找二等座。",
+            ),
+            "tasks": (
+                "任务进度",
+                "开始任务后会自动切到这里：每个账号当前在做什么、结果如何，一眼看清。",
+                "运行策略就在这一页。\n轮询间隔、成功后是否停止、订单上限都在这里。",
+            ),
+            "log": (
+                "运行日志",
+                "这里保留详细过程，便于排查问题；日常只需要看「任务进度」即可。",
+                "日志脱敏后保存在本机。\n日常只看「任务进度」即可。",
+            ),
+            "accounts": (
+                "账号与登录",
+                "扫码登录后勾选本次参与的账号；不同账号还可以分别绑定不同行程。",
+                "一个 12306 账号只绑定一个本地账号。\n换人时，请新建一个本地账号名。",
+            ),
+        }
+        title, subtitle, tip = page_meta[key]
+        self._current_page = key
+        self.page_title_var.set(title)
+        self.page_subtitle_var.set(subtitle)
+        self.tip_var.set(tip)
+        for nav_key, item in self.nav_items.items():
+            item.set_active(nav_key == key)
+        page.tkraise()
+
+    @staticmethod
+    def _toggle_chip(master, text, variable, command=None):
+        return tk.Checkbutton(
+            master, text=text, variable=variable, command=command, onvalue=True,
+            offvalue=False, indicatoron=False, bg="#F1F5F9", fg=TEXT_SECONDARY,
+            activebackground="#E2E8F0", activeforeground=TEXT, selectcolor=PRIMARY_SOFT,
+            font=("Microsoft YaHei UI", 9, "bold"), relief="flat", bd=0,
+            highlightthickness=0, padx=11, pady=5, cursor="hand2",
         )
-        ttk.Combobox(
-            row, textvariable=self.success_policy_var,
-            values=[SUCCESS_POLICY_LABELS[code] for code in SUCCESS_STOP_POLICIES],
-            state="readonly", width=18,
-        ).pack(side="left", padx=(5, 12))
-        tk.Label(row, text="订单上限", bg=CARD, fg="#1e293b").pack(side="left")
-        self.max_orders_var = tk.StringVar(value=str(self.prefs.get("max_orders", 0)))
-        ttk.Spinbox(row, from_=0, to=999, textvariable=self.max_orders_var, width=4).pack(
-            side="left", padx=(5, 2)
-        )
-        tk.Label(row, text="0=不限", bg=CARD, fg=MUTED).pack(side="left", padx=(0, 8))
-        self.stop_btn = ttk.Button(row, text="停止", command=self.stop, style="Danger.TButton", state="disabled")
-        self.stop_btn.pack(side="right", padx=(6, 0))
-        self.buy_btn = ttk.Button(row, text="立即开抢", command=lambda: self.start(MODE_BUY), style="Success.TButton")
-        self.buy_btn.pack(side="right", padx=(6, 0))
-        self.sale_btn = ttk.Button(row, text="开售模式", command=self.open_sale_mode, style="Sale.TButton")
-        self.sale_btn.pack(side="right", padx=(6, 0))
-        self.watch_btn = ttk.Button(row, text="开始监控", command=lambda: self.start(MODE_WATCH))
-        self.watch_btn.pack(side="right", padx=(6, 0))
-        self.preview_btn = ttk.Button(row, text="查询可选票", command=self.preview_tickets, style="Accent.TButton")
-        self.preview_btn.pack(side="right", padx=(6, 0))
-        self.state_var = tk.StringVar(value="就绪：设置选票条件后，可先查询可选票")
-        ttk.Label(card, textvariable=self.state_var, style="Status.TLabel").pack(anchor="w", padx=14, pady=(0, 6))
 
     def _build_trip_tab(self):
-        left = ttk.LabelFrame(self.tab_trip, text="行程与车次范围", padding=12)
-        left.pack(side="left", fill="both", expand=True, padx=(0, 7))
-        right = ttk.LabelFrame(self.tab_trip, text="时间、类型与排序", padding=12)
-        right.pack(side="left", fill="both", expand=True, padx=(7, 0))
-        left.columnconfigure(1, weight=1)
-        left.columnconfigure(3, weight=1)
+        trip_card = Card(self.tab_trip, padding=(20, 12))
+        trip_card.pack(fill="x", pady=(0, 10))
+        trip_body = trip_card.body
+        trip_head = tk.Frame(trip_body, bg=SURFACE)
+        trip_head.pack(fill="x", pady=(0, 8))
+        tk.Label(
+            trip_head, text="行程信息", bg=SURFACE, fg=TEXT,
+            font=("Microsoft YaHei UI", 11, "bold"),
+        ).pack(side="left")
+        tk.Label(
+            trip_head, text="先确定路线和日期；中间按钮可以快速交换出发站与到达站。",
+            bg=SURFACE, fg=MUTED, font=("Microsoft YaHei UI", 9),
+        ).pack(side="left", padx=(10, 0), pady=(2, 0))
 
-        ttk.Label(left, text="出发站", style="Card.TLabel").grid(row=0, column=0, sticky="w", pady=7)
+        fields = tk.Frame(trip_body, bg=SURFACE)
+        fields.pack(fill="x")
+        for column in (0, 2, 4):
+            fields.grid_columnconfigure(column, weight=1, uniform="trip_field")
+
+        def field_label(parent, text):
+            return tk.Label(
+                parent, text=text, bg=SURFACE, fg=TEXT_SECONDARY,
+                font=("Microsoft YaHei UI", 9, "bold"), anchor="w",
+            )
+
+        origin_field = tk.Frame(fields, bg=SURFACE)
+        origin_field.grid(row=0, column=0, sticky="ew")
+        field_label(origin_field, "出发站").pack(anchor="w")
         self.from_var = tk.StringVar(value=self.prefs["from_station"])
-        ttk.Combobox(left, textvariable=self.from_var, values=self.station_names,
-                     width=13).grid(row=0, column=1, sticky="ew", padx=(6, 16), pady=7)
-        ttk.Label(left, text="到达站", style="Card.TLabel").grid(row=0, column=2, sticky="w", pady=7)
+        ttk.Combobox(
+            origin_field, textvariable=self.from_var, values=self.station_names, width=14,
+        ).pack(fill="x", pady=(5, 0))
+
+        ttk.Button(
+            fields, text="交换", width=4, command=self._swap_stations, style="Small.TButton",
+        ).grid(row=0, column=1, padx=9, pady=(23, 0), sticky="w")
+
+        destination_field = tk.Frame(fields, bg=SURFACE)
+        destination_field.grid(row=0, column=2, sticky="ew")
+        field_label(destination_field, "到达站").pack(anchor="w")
         self.to_var = tk.StringVar(value=self.prefs["to_station"])
-        ttk.Combobox(left, textvariable=self.to_var, values=self.station_names,
-                     width=13).grid(row=0, column=3, sticky="ew", padx=(6, 0), pady=7)
+        ttk.Combobox(
+            destination_field, textvariable=self.to_var, values=self.station_names, width=14,
+        ).pack(fill="x", pady=(5, 0))
 
-        ttk.Label(left, text="乘车日期", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=7)
-        dates = [(datetime.date.today() + datetime.timedelta(days=i)).strftime("%Y-%m-%d")
-                 for i in range(1, 31)]
+        date_field = tk.Frame(fields, bg=SURFACE)
+        date_field.grid(row=0, column=4, sticky="ew", padx=(20, 0))
+        field_label(date_field, "乘车日期").pack(anchor="w")
+        dates = [
+            (datetime.date.today() + datetime.timedelta(days=i)).strftime("%Y-%m-%d")
+            for i in range(1, 31)
+        ]
         self.date_var = tk.StringVar(value=self.prefs["train_date"])
-        date_holder = ttk.Frame(left, style="Card.TFrame")
-        date_holder.grid(row=1, column=1, sticky="ew", padx=(6, 16), pady=7)
-        ttk.Combobox(date_holder, textvariable=self.date_var, values=dates,
-                     width=11).pack(side="left", fill="x", expand=True)
-        ttk.Button(date_holder, text="日历", width=5,
-                   command=self.open_date_picker).pack(side="left", padx=(4, 0))
-        ttk.Label(left, text="优先车次", style="Card.TLabel").grid(row=1, column=2, sticky="w", pady=7)
-        self.trains_var = tk.StringVar(value=self.prefs["trains"])
-        ttk.Entry(left, textvariable=self.trains_var).grid(row=1, column=3, sticky="ew", padx=(6, 0), pady=7)
+        date_holder = tk.Frame(date_field, bg=SURFACE)
+        date_holder.pack(fill="x", pady=(5, 0))
+        ttk.Combobox(
+            date_holder, textvariable=self.date_var, values=dates, width=12,
+        ).pack(side="left", fill="x", expand=True)
+        ttk.Button(
+            date_holder, text="选择日期", command=self.open_date_picker, style="SmallAccent.TButton",
+        ).pack(side="left", padx=(6, 0))
 
-        ttk.Label(left, text="排除车次", style="Card.TLabel").grid(row=2, column=0, sticky="w", pady=7)
+        self.station_rule_hint_var = tk.StringVar(value="")
+        self.station_rule_hint_label = tk.Label(
+            self.tab_trip, textvariable=self.station_rule_hint_var, bg=PRIMARY_SOFT,
+            fg=TEXT_SECONDARY, font=("Microsoft YaHei UI", 9), anchor="w",
+            justify="left", padx=11, pady=6, wraplength=860,
+        )
+        lower = tk.Frame(self.tab_trip, bg=BG)
+        lower.pack(fill="both", expand=True)
+        self.trip_lower = lower
+        lower.grid_columnconfigure(0, weight=1, uniform="trip_lower")
+        lower.grid_columnconfigure(1, weight=1, uniform="trip_lower")
+        lower.grid_rowconfigure(0, weight=1)
+
+        # 左卡：车次范围与排序
+        train_card = Card(lower, padding=(20, 12))
+        train_card.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+        train_body = train_card.body
+        train_head = tk.Frame(train_body, bg=SURFACE)
+        train_head.pack(fill="x", pady=(0, 8))
+        tk.Label(
+            train_head, text="车次范围", bg=SURFACE, fg=TEXT,
+            font=("Microsoft YaHei UI", 11, "bold"),
+        ).pack(side="left")
+        tk.Label(
+            train_head, text="优先和排除都可留空，不确定也没关系。",
+            bg=SURFACE, fg=MUTED, font=("Microsoft YaHei UI", 9),
+        ).pack(side="left", padx=(10, 0), pady=(2, 0))
+
+        field_label(train_body, "优先车次").pack(anchor="w")
+        self.trains_var = tk.StringVar(value=self.prefs["trains"])
+        ttk.Entry(train_body, textvariable=self.trains_var).pack(fill="x", pady=(4, 0))
+        tk.Label(
+            train_body, text="按填写顺序优先；多个车次用逗号或空格分隔。",
+            bg=SURFACE, fg=MUTED, font=("Microsoft YaHei UI", 8),
+        ).pack(anchor="w", pady=(2, 6))
+
+        field_label(train_body, "排除车次").pack(anchor="w")
         self.exclude_var = tk.StringVar(value=self.prefs["exclude_trains"])
-        ttk.Entry(left, textvariable=self.exclude_var).grid(row=2, column=1, columnspan=3,
-                                                           sticky="ew", padx=(6, 0), pady=7)
-        ttk.Label(
-            left, style="Muted.TLabel", wraplength=450, justify="left",
-            text="多个车次用逗号或空格分隔。优先车次按填写顺序匹配；留空时按右侧排序规则选择。排除车次优先于其他条件。",
-        ).grid(row=3, column=0, columnspan=4, sticky="w", pady=(8, 0))
+        ttk.Entry(train_body, textvariable=self.exclude_var).pack(fill="x", pady=(4, 0))
+        tk.Label(
+            train_body, text="这些车次不买；排除条件优先于优先车次。",
+            bg=SURFACE, fg=MUTED, font=("Microsoft YaHei UI", 8),
+        ).pack(anchor="w", pady=(2, 6))
+
+        field_label(train_body, "首选类型").pack(anchor="w", pady=(2, 4))
+        type_row = tk.Frame(train_body, bg=SURFACE)
+        type_row.pack(fill="x")
+        for code in TRAIN_TYPE_CODES:
+            var = tk.BooleanVar(value=(code in self.prefs["train_types"]))
+            self.train_type_vars[code] = var
+            self._toggle_chip(type_row, TRAIN_TYPE_LABELS[code], var).pack(
+                side="left", padx=(0, 6),
+            )
+
+        sort_row = tk.Frame(train_body, bg=SURFACE)
+        sort_row.pack(fill="x", pady=(8, 0))
+        field_label(sort_row, "没填优先车次时，按什么排序").pack(side="left")
+        self.sort_var = tk.StringVar(value=TRAIN_SORT_LABELS[self.prefs["sort_by"]])
+        ttk.Combobox(
+            sort_row, textvariable=self.sort_var, state="readonly",
+            values=[TRAIN_SORT_LABELS[code] for code in TRAIN_SORT_CODES], width=18,
+        ).pack(side="right")
+
+        # 右卡：时间偏好
+        time_card = Card(lower, padding=(20, 12))
+        time_card.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
+        right = time_card.body
+        time_head = tk.Frame(right, bg=SURFACE)
+        time_head.pack(fill="x", pady=(0, 8))
+        tk.Label(
+            time_head, text="时间偏好", bg=SURFACE, fg=TEXT,
+            font=("Microsoft YaHei UI", 11, "bold"),
+        ).pack(side="left")
+        tk.Label(
+            time_head, text="默认按具体时刻匹配；不限制就取消对应「限定」。",
+            bg=SURFACE, fg=MUTED, font=("Microsoft YaHei UI", 9),
+        ).pack(side="left", padx=(10, 0), pady=(2, 0))
 
         self.time_mode_var = tk.StringVar(value=self.prefs["time_mode"])
-        mode_row = ttk.Frame(right, style="Card.TFrame")
-        mode_row.grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 6))
-        ttk.Label(mode_row, text="时间匹配方式", style="Card.TLabel").pack(side="left", padx=(0, 8))
-        ttk.Radiobutton(
-            mode_row, text="具体时刻（推荐）", value="exact",
-            variable=self.time_mode_var, command=self._on_time_mode_change,
-        ).pack(side="left", padx=4)
-        ttk.Radiobutton(
-            mode_row, text="时间段范围", value="range",
-            variable=self.time_mode_var, command=self._on_time_mode_change,
-        ).pack(side="left", padx=4)
+        mode_row = tk.Frame(right, bg=SURFACE)
+        mode_row.pack(fill="x", pady=(0, 6))
+        for label, value in (("具体时刻（推荐）", "exact"), ("时间段范围", "range")):
+            tk.Radiobutton(
+                mode_row, text=label, value=value, variable=self.time_mode_var,
+                command=self._on_time_mode_change, indicatoron=False,
+                bg="#F1F5F9", fg=TEXT_SECONDARY, activebackground="#E2E8F0",
+                activeforeground=TEXT, selectcolor=PRIMARY_SOFT,
+                font=("Microsoft YaHei UI", 9, "bold"), relief="flat", bd=0,
+                highlightthickness=0, padx=12, pady=5, cursor="hand2",
+            ).pack(side="left", padx=(0, 6))
 
         self.depart_from_var = tk.StringVar(value=self.prefs["depart_from"])
         self.depart_to_var = tk.StringVar(value=self.prefs["depart_to"])
         self.arrive_from_var = tk.StringVar(value=self.prefs["arrive_from"])
         self.arrive_to_var = tk.StringVar(value=self.prefs["arrive_to"])
-
-        self.time_panel = ttk.Frame(right, style="Card.TFrame")
-        self.time_panel.grid(row=1, column=0, columnspan=4, sticky="ew", pady=(0, 4))
-        self.time_panel.columnconfigure(0, weight=1)
+        self.time_panel = tk.Frame(right, bg=SURFACE)
+        self.time_panel.pack(fill="x")
+        self.time_panel.grid_columnconfigure(0, weight=1)
 
         # 主模式：直接填目标出发/到达时刻，再按容差换算成匹配区间。
-        self.exact_frame = ttk.Frame(self.time_panel, style="Card.TFrame")
+        self.exact_frame = tk.Frame(self.time_panel, bg=SURFACE)
         self.exact_frame.grid(row=0, column=0, sticky="ew")
         self.depart_enabled_var = tk.BooleanVar(value=bool(self.prefs["depart_enabled"]))
-        ttk.Checkbutton(
-            self.exact_frame, text="限定出发", variable=self.depart_enabled_var,
-            command=self._sync_exact_controls,
-        ).grid(row=0, column=0, sticky="w", pady=5)
+        self._toggle_chip(
+            self.exact_frame, "限定出发", self.depart_enabled_var, self._sync_exact_controls,
+        ).grid(row=0, column=0, sticky="w", pady=4)
         self.depart_at_var = tk.StringVar(value=self.prefs["depart_at"])
         self.depart_at_picker = TimePicker(self.exact_frame, self.depart_at_var)
-        self.depart_at_picker.grid(row=0, column=1, sticky="w", padx=(8, 12), pady=5)
-        ttk.Label(self.exact_frame, text="目标出发，允许", style="Card.TLabel").grid(
-            row=0, column=2, sticky="w", pady=5
+        self.depart_at_picker.grid(row=0, column=1, sticky="w", padx=(8, 8), pady=4)
+        ttk.Label(self.exact_frame, text="容差", style="Card.TLabel").grid(
+            row=0, column=2, sticky="w", pady=4
         )
         self.depart_tolerance_var = tk.StringVar(
             value=TOLERANCE_LABELS[self.prefs["depart_tolerance"]]
         )
         self.depart_tol_box = ttk.Combobox(
             self.exact_frame, textvariable=self.depart_tolerance_var,
-            values=[label for label, _ in TOLERANCE_OPTIONS], state="readonly", width=17,
+            values=[label for label, _ in TOLERANCE_OPTIONS], state="readonly", width=15,
         )
-        self.depart_tol_box.grid(row=0, column=3, sticky="w", padx=(6, 0), pady=5)
+        self.depart_tol_box.grid(row=0, column=3, sticky="w", padx=(4, 0), pady=4)
 
         self.arrive_enabled_var = tk.BooleanVar(value=bool(self.prefs["arrive_enabled"]))
-        ttk.Checkbutton(
-            self.exact_frame, text="限定到达", variable=self.arrive_enabled_var,
-            command=self._sync_exact_controls,
-        ).grid(row=1, column=0, sticky="w", pady=5)
+        self._toggle_chip(
+            self.exact_frame, "限定到达", self.arrive_enabled_var, self._sync_exact_controls,
+        ).grid(row=1, column=0, sticky="w", pady=4)
         self.arrive_at_var = tk.StringVar(value=self.prefs["arrive_at"])
         self.arrive_at_picker = TimePicker(self.exact_frame, self.arrive_at_var)
-        self.arrive_at_picker.grid(row=1, column=1, sticky="w", padx=(8, 12), pady=5)
-        ttk.Label(self.exact_frame, text="目标到达，允许", style="Card.TLabel").grid(
-            row=1, column=2, sticky="w", pady=5
+        self.arrive_at_picker.grid(row=1, column=1, sticky="w", padx=(8, 8), pady=4)
+        ttk.Label(self.exact_frame, text="容差", style="Card.TLabel").grid(
+            row=1, column=2, sticky="w", pady=4
         )
         self.arrive_tolerance_var = tk.StringVar(
             value=TOLERANCE_LABELS[self.prefs["arrive_tolerance"]]
         )
         self.arrive_tol_box = ttk.Combobox(
             self.exact_frame, textvariable=self.arrive_tolerance_var,
-            values=[label for label, _ in TOLERANCE_OPTIONS], state="readonly", width=17,
+            values=[label for label, _ in TOLERANCE_OPTIONS], state="readonly", width=15,
         )
-        self.arrive_tol_box.grid(row=1, column=3, sticky="w", padx=(6, 0), pady=5)
+        self.arrive_tol_box.grid(row=1, column=3, sticky="w", padx=(4, 0), pady=4)
 
         # 可选模式：原有时间段范围选择，保留给需要宽窗口的用户。
-        self.range_frame = ttk.Frame(self.time_panel, style="Card.TFrame")
+        self.range_frame = tk.Frame(self.time_panel, bg=SURFACE)
         self.range_frame.grid(row=0, column=0, sticky="ew")
         ttk.Label(self.range_frame, text="出发", style="Card.TLabel").grid(
             row=0, column=0, sticky="w", pady=4
@@ -876,26 +1417,19 @@ class App(tk.Tk):
         )
         self.arrive_range.grid(row=1, column=1, sticky="w", padx=(8, 0), pady=4)
 
-        type_row = ttk.Frame(right, style="Card.TFrame")
-        type_row.grid(row=2, column=0, columnspan=4, sticky="w", pady=(10, 4))
-        ttk.Label(type_row, text="首选类型", style="Card.TLabel").pack(side="left", padx=(0, 8))
-        for code in TRAIN_TYPE_CODES:
-            var = tk.BooleanVar(value=(code in self.prefs["train_types"]))
-            self.train_type_vars[code] = var
-            ttk.Checkbutton(type_row, text=TRAIN_TYPE_LABELS[code], variable=var).pack(side="left", padx=4)
-
-        sort_row = ttk.Frame(right, style="Card.TFrame")
-        sort_row.grid(row=3, column=0, columnspan=4, sticky="w", pady=(10, 0))
-        ttk.Label(sort_row, text="无优先名单时排序", style="Card.TLabel").pack(side="left", padx=(0, 8))
-        self.sort_var = tk.StringVar(value=TRAIN_SORT_LABELS[self.prefs["sort_by"]])
-        ttk.Combobox(sort_row, textvariable=self.sort_var, state="readonly",
-                     values=[TRAIN_SORT_LABELS[code] for code in TRAIN_SORT_CODES],
-                     width=18).pack(side="left")
         self.time_hint_var = tk.StringVar(value="")
-        ttk.Label(
-            right, textvariable=self.time_hint_var,
-            style="Muted.TLabel", wraplength=470, justify="left",
-        ).grid(row=4, column=0, columnspan=4, sticky="w", pady=(14, 0))
+        self.time_hint_label = tk.Label(
+            right, textvariable=self.time_hint_var, bg=PRIMARY_SOFT, fg=TEXT_SECONDARY,
+            font=("Microsoft YaHei UI", 9), wraplength=400, justify="left",
+            anchor="w", padx=12, pady=9,
+        )
+        self.time_hint_label.pack(fill="x", pady=(8, 0))
+        tk.Label(
+            right,
+            text="小贴士：取消勾选任一「限定」就会放宽对应条件；切换「时间段范围」可按整段时段筛选。",
+            bg=SURFACE, fg=MUTED, font=("Microsoft YaHei UI", 9), wraplength=400,
+            justify="left", anchor="w",
+        ).pack(fill="x", pady=(6, 0))
 
         for variable in (
             self.time_mode_var, self.depart_enabled_var, self.arrive_enabled_var,
@@ -906,6 +1440,14 @@ class App(tk.Tk):
         ):
             variable.trace_add("write", self._on_time_preference_changed)
         self._on_time_mode_change()
+        for variable in (
+            self.depart_from_var, self.depart_to_var,
+            self.arrive_from_var, self.arrive_to_var,
+        ):
+            variable.trace_add("write", self._update_dock_summary)
+        for variable in (self.from_var, self.to_var):
+            variable.trace_add("write", self._update_station_rule_hint)
+        self._update_station_rule_hint()
 
     def _tolerance_minutes(self, variable: tk.StringVar) -> int:
         label = variable.get()
@@ -975,50 +1517,81 @@ class App(tk.Tk):
         self.time_hint_var.set("具体时刻匹配：" + "；".join(parts) + suffix)
 
     def _build_people_tab(self):
-        left = ttk.LabelFrame(self.tab_people, text="席别优先级（从上到下依次优先）", padding=12)
-        left.pack(side="left", fill="both", expand=False, padx=(0, 7))
-        right = ttk.LabelFrame(self.tab_people, text="乘车人与票种（逐人自主选择）", padding=12)
-        right.pack(side="left", fill="both", expand=True, padx=(7, 0))
-
+        self.tab_people.grid_rowconfigure(0, weight=1)
+        self.tab_people.grid_columnconfigure(1, weight=1)
+        left_card = Card(self.tab_people, padding=(18, 16))
+        left_card.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+        left = left_card.body
+        tk.Label(
+            left, text="席别优先级", bg=SURFACE, fg=TEXT,
+            font=("Microsoft YaHei UI", 11, "bold"),
+        ).pack(anchor="w")
+        tk.Label(
+            left, text="从上到下依次优先；排在最上面的席别会先被匹配。",
+            bg=SURFACE, fg=MUTED, font=("Microsoft YaHei UI", 9),
+            wraplength=280, justify="left",
+        ).pack(anchor="w", pady=(2, 10))
         self.seat_listbox = tk.Listbox(
-            left, height=11, width=21, exportselection=False, activestyle="none",
-            font=("Microsoft YaHei UI", 11), selectbackground="#bfdbfe",
-            selectforeground="#0f172a", relief="flat", highlightthickness=1,
-            highlightbackground="#cbd5e1",
+            left, height=8, width=24, exportselection=False, activestyle="none",
+            font=("Microsoft YaHei UI", 11), selectbackground="#DBEAFE",
+            selectforeground=TEXT, relief="flat", highlightthickness=1,
+            highlightbackground=BORDER, highlightcolor=PRIMARY, bd=0,
+            bg=ROW_BG, fg=TEXT,
         )
-        self.seat_listbox.pack(fill="both", expand=True)
-        add_row = ttk.Frame(left, style="Card.TFrame")
-        add_row.pack(fill="x", pady=(8, 4))
+        self.seat_listbox.pack(fill="both", expand=True, pady=(0, 10))
+        add_row = tk.Frame(left, bg=SURFACE)
+        add_row.pack(fill="x", pady=(0, 8))
         self.add_seat_var = tk.StringVar(value="")
         self.add_seat_box = ttk.Combobox(
             add_row, textvariable=self.add_seat_var, values=SEAT_CHOICES,
-            state="readonly", width=11,
+            state="readonly", width=13,
         )
-        self.add_seat_box.pack(side="left")
-        ttk.Button(add_row, text="添加", command=self._add_seat).pack(side="left", padx=(5, 0))
-        button_row = ttk.Frame(left, style="Card.TFrame")
-        button_row.pack(fill="x", pady=(3, 0))
-        ttk.Button(button_row, text="上移", command=lambda: self._move_seat(-1)).pack(side="left")
-        ttk.Button(button_row, text="下移", command=lambda: self._move_seat(1)).pack(side="left", padx=4)
-        ttk.Button(button_row, text="移除", command=self._remove_seat).pack(side="left")
-        ttk.Label(left, style="Muted.TLabel", wraplength=230, justify="left",
-                  text="例如把「二等座」放在「一等座」前，系统会先找二等座；也可从可选票预览直接指定席别。"
-                  ).pack(anchor="w", pady=(8, 0))
+        self.add_seat_box.pack(side="left", fill="x", expand=True)
+        ttk.Button(
+            add_row, text="添加席别", command=self._add_seat, style="SmallAccent.TButton",
+        ).pack(side="left", padx=(6, 0))
+        button_row = tk.Frame(left, bg=SURFACE)
+        button_row.pack(fill="x")
+        ttk.Button(
+            button_row, text="上移", command=lambda: self._move_seat(-1), style="Small.TButton",
+        ).pack(side="left", padx=(0, 6))
+        ttk.Button(
+            button_row, text="下移", command=lambda: self._move_seat(1), style="Small.TButton",
+        ).pack(side="left", padx=(0, 6))
+        ttk.Button(
+            button_row, text="移除", command=self._remove_seat, style="SmallDanger.TButton",
+        ).pack(side="left")
+        tk.Label(
+            left, bg=PRIMARY_SOFT, fg=TEXT_SECONDARY, font=("Microsoft YaHei UI", 9),
+            wraplength=280, justify="left", anchor="w", padx=11, pady=9,
+            text="例：把「二等座」放在「一等座」前，系统会先找二等座。也可以在「查询可选票」里直接点选。",
+        ).pack(fill="x", pady=(10, 0))
 
-        ttk.Label(
-            right, style="Muted.TLabel",
-            text="勾选本次出行人；可为每人分别选择成人票或学生票。先点上方「检查登录并读取联系人」。",
-        ).pack(anchor="w", pady=(0, 6))
-        holder = ttk.Frame(right, style="Card.TFrame")
+        right_card = Card(self.tab_people, padding=(18, 16))
+        right_card.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
+        right = right_card.body
+        tk.Label(
+            right, text="乘车人与票种", bg=SURFACE, fg=TEXT,
+            font=("Microsoft YaHei UI", 11, "bold"),
+        ).pack(anchor="w")
+        tk.Label(
+            right, text="勾选本次出行人；每位乘车人都可以单独选择成人票或学生票。",
+            bg=SURFACE, fg=MUTED, font=("Microsoft YaHei UI", 9),
+        ).pack(anchor="w", pady=(2, 4))
+        tk.Label(
+            right, text="还没看到联系人？点右上角「检查登录」刷新联系人和有效状态。",
+            bg=SURFACE, fg=PRIMARY_DARK, font=("Microsoft YaHei UI", 9),
+        ).pack(anchor="w", pady=(0, 8))
+        holder = tk.Frame(right, bg=SURFACE)
         holder.pack(fill="both", expand=True)
         self.contact_canvas = tk.Canvas(
-            holder, bg=CARD, highlightthickness=0, height=310,
+            holder, bg=SURFACE, highlightthickness=0, height=300,
         )
         scrollbar = ttk.Scrollbar(holder, orient="vertical", command=self.contact_canvas.yview)
         self.contact_canvas.configure(yscrollcommand=scrollbar.set)
         scrollbar.pack(side="right", fill="y")
         self.contact_canvas.pack(side="left", fill="both", expand=True)
-        self.contact_inner = ttk.Frame(self.contact_canvas, style="Card.TFrame")
+        self.contact_inner = tk.Frame(self.contact_canvas, bg=SURFACE)
         self._contact_window = self.contact_canvas.create_window(
             (0, 0), window=self.contact_inner, anchor="nw"
         )
@@ -1034,46 +1607,163 @@ class App(tk.Tk):
         self.contact_canvas.bind("<Leave>", lambda event: self.contact_canvas.unbind_all("<MouseWheel>"))
 
     def _build_log_tab(self):
-        ttk.Label(
-            self.tab_log, style="Muted.TLabel",
-            text="日志已脱敏并写入 cache/logs/；下单状态由共享状态机持久化。",
-        ).pack(anchor="w", pady=(0, 6))
+        card = Card(self.tab_log, padding=(18, 14))
+        card.pack(fill="both", expand=True)
+        header = tk.Frame(card.body, bg=SURFACE)
+        header.pack(fill="x", pady=(0, 8))
+        title_block = tk.Frame(header, bg=SURFACE)
+        title_block.pack(side="left")
+        tk.Label(
+            title_block, text="详细过程", bg=SURFACE, fg=TEXT,
+            font=("Microsoft YaHei UI", 11, "bold"),
+        ).pack(anchor="w")
+        tk.Label(
+            title_block, text="已脱敏并写入本机 cache/logs；日常只看「任务进度」即可。",
+            bg=SURFACE, fg=MUTED, font=("Microsoft YaHei UI", 9),
+        ).pack(anchor="w", pady=(2, 0))
+        ttk.Button(
+            header, text="清空显示", command=self._clear_log_view, style="Small.TButton",
+        ).pack(side="right", padx=(6, 0))
+        ttk.Button(
+            header, text="复制日志", command=self._copy_logs, style="SmallAccent.TButton",
+        ).pack(side="right")
         self.log_box = scrolledtext.ScrolledText(
-            self.tab_log, height=18, state="disabled", font=("Consolas", 10),
-            wrap="word", relief="flat", bg="#f8fafc", fg="#1e293b",
+            card.body, height=18, state="disabled", font=("Consolas", 9),
+            wrap="word", relief="flat", bd=0, bg="#0F172A", fg="#CBD5E1",
+            insertbackground="white", selectbackground="#1E40AF", selectforeground="white",
+            padx=12, pady=10, highlightthickness=0,
         )
         self.log_box.pack(fill="both", expand=True)
+        self.log_box.tag_configure("error", foreground="#FCA5A5")
+        self.log_box.tag_configure("warn", foreground="#FCD34D")
+        self.log_box.tag_configure("success", foreground="#86EFAC")
+        self.log_box.tag_configure("info", foreground="#CBD5E1")
 
     def _build_tasks_tab(self):
-        ttk.Label(
-            self.tab_tasks, style="Muted.TLabel",
-            text="本次运行各账号的实时状态；可选中一行停止该账号，已停止/成功/待核对等记录会保留供查看。",
-        ).pack(anchor="w", pady=(0, 6))
-        bottom = ttk.Frame(self.tab_tasks, style="Card.TFrame")
-        bottom.pack(side="bottom", fill="x", pady=(8, 0))
-        self.task_summary_var = tk.StringVar(value="尚无运行任务。")
-        ttk.Label(
-            bottom, textvariable=self.task_summary_var, style="Card.TLabel",
+        metrics = tk.Frame(self.tab_tasks, bg=BG)
+        metrics.pack(fill="x", pady=(0, 10))
+        for column in range(4):
+            metrics.grid_columnconfigure(column, weight=1, uniform="task_metric")
+        self.metric_vars = {}
+        for column, (key, caption, color) in enumerate((
+            ("total", "全部任务", TEXT),
+            ("active", "进行中", PRIMARY),
+            ("success", "已成功", GREEN),
+            ("attention", "需处理", AMBER_DARK),
+        )):
+            card = Card(metrics, padding=(16, 10))
+            card.grid(
+                row=0, column=column, sticky="ew",
+                padx=(0 if column == 0 else 5, 0 if column == 3 else 5),
+            )
+            tk.Label(
+                card.body, text=caption, bg=SURFACE, fg=MUTED,
+                font=("Microsoft YaHei UI", 9, "bold"),
+            ).pack(anchor="w")
+            variable = tk.StringVar(value="0")
+            self.metric_vars[key] = variable
+            tk.Label(
+                card.body, textvariable=variable, bg=SURFACE, fg=color,
+                font=("Microsoft YaHei UI", 20, "bold"),
+            ).pack(anchor="w", pady=(2, 0))
+
+        policy_card = Card(self.tab_tasks, padding=(18, 11))
+        policy_card.pack(fill="x", pady=(0, 10))
+        policy_head = tk.Frame(policy_card.body, bg=SURFACE)
+        policy_head.pack(fill="x", pady=(0, 7))
+        tk.Label(
+            policy_head, text="运行策略", bg=SURFACE, fg=TEXT,
+            font=("Microsoft YaHei UI", 10, "bold"),
         ).pack(side="left")
+        tk.Label(
+            policy_head, text="低频查询；遇到限流会自动退避。", bg=SURFACE, fg=MUTED,
+            font=("Microsoft YaHei UI", 9),
+        ).pack(side="left", padx=(10, 0))
+        controls = tk.Frame(policy_card.body, bg=SURFACE)
+        controls.pack(fill="x")
+
+        interval_group = tk.Frame(controls, bg=SURFACE)
+        interval_group.pack(side="left", padx=(0, 26))
+        tk.Label(
+            interval_group, text="轮询间隔（秒）", bg=SURFACE, fg=TEXT_SECONDARY,
+            font=("Microsoft YaHei UI", 9, "bold"),
+        ).pack(anchor="w")
+        interval_row = tk.Frame(interval_group, bg=SURFACE)
+        interval_row.pack(anchor="w", pady=(4, 0))
+        ttk.Spinbox(
+            interval_row, from_=3, to=60, textvariable=self.interval_var, width=6,
+        ).pack(side="left")
+        tk.Label(
+            interval_row, text="最低 3 秒", bg=SURFACE, fg=MUTED,
+            font=("Microsoft YaHei UI", 8),
+        ).pack(side="left", padx=(7, 0))
+
+        policy_group = tk.Frame(controls, bg=SURFACE)
+        policy_group.pack(side="left", padx=(0, 26))
+        tk.Label(
+            policy_group, text="成功后怎么停止", bg=SURFACE, fg=TEXT_SECONDARY,
+            font=("Microsoft YaHei UI", 9, "bold"),
+        ).pack(anchor="w")
+        ttk.Combobox(
+            policy_group, textvariable=self.success_policy_var,
+            values=[SUCCESS_POLICY_LABELS[code] for code in SUCCESS_STOP_POLICIES],
+            state="readonly", width=21,
+        ).pack(anchor="w", pady=(4, 0))
+
+        max_group = tk.Frame(controls, bg=SURFACE)
+        max_group.pack(side="left")
+        tk.Label(
+            max_group, text="订单上限", bg=SURFACE, fg=TEXT_SECONDARY,
+            font=("Microsoft YaHei UI", 9, "bold"),
+        ).pack(anchor="w")
+        max_row = tk.Frame(max_group, bg=SURFACE)
+        max_row.pack(anchor="w", pady=(4, 0))
+        ttk.Spinbox(
+            max_row, from_=0, to=999, textvariable=self.max_orders_var, width=5,
+        ).pack(side="left")
+        tk.Label(
+            max_row, text="0 = 不限", bg=SURFACE, fg=MUTED,
+            font=("Microsoft YaHei UI", 8),
+        ).pack(side="left", padx=(7, 0))
+
+        table_card = Card(self.tab_tasks, padding=(18, 14))
+        table_card.pack(fill="both", expand=True)
+        table_head = tk.Frame(table_card.body, bg=SURFACE)
+        table_head.pack(fill="x", pady=(0, 8))
+        title_block = tk.Frame(table_head, bg=SURFACE)
+        title_block.pack(side="left")
+        tk.Label(
+            title_block, text="实时任务", bg=SURFACE, fg=TEXT,
+            font=("Microsoft YaHei UI", 11, "bold"),
+        ).pack(anchor="w")
+        tk.Label(
+            title_block, text="每个账号一行；可以选中一行后只停止该账号。",
+            bg=SURFACE, fg=MUTED, font=("Microsoft YaHei UI", 9),
+        ).pack(anchor="w", pady=(2, 0))
         self.stop_job_btn = ttk.Button(
-            bottom, text="停止所选账号", style="Danger.TButton",
+            table_head, text="停止所选账号", style="SmallDanger.TButton",
             command=self.stop_selected_job, state="disabled",
         )
         self.stop_job_btn.pack(side="right")
-        holder = ttk.Frame(self.tab_tasks, style="Card.TFrame")
+        self.task_summary_var = tk.StringVar(value="尚无运行任务。")
+        tk.Label(
+            table_card.body, textvariable=self.task_summary_var, bg=SURFACE,
+            fg=TEXT_SECONDARY, font=("Microsoft YaHei UI", 9, "bold"), anchor="w",
+        ).pack(side="bottom", anchor="w", pady=(6, 0))
+        holder = tk.Frame(table_card.body, bg=SURFACE)
         holder.pack(fill="both", expand=True)
         columns = ("account", "route", "date", "target", "status", "detail", "updated")
         self.task_tree = ttk.Treeview(
-            holder, columns=columns, show="headings", selectmode="browse", height=16,
+            holder, columns=columns, show="headings", selectmode="browse", height=7,
         )
         specs = (
-            ("account", "账号", 110, "w"),
-            ("route", "行程", 180, "w"),
-            ("date", "乘车日期", 95, "center"),
-            ("target", "车次 / 席别", 150, "w"),
-            ("status", "当前状态", 95, "center"),
-            ("detail", "最近信息", 280, "w"),
-            ("updated", "更新时间", 75, "center"),
+            ("account", "账号", 95, "w"),
+            ("route", "行程", 135, "w"),
+            ("date", "乘车日期", 92, "center"),
+            ("target", "车次 / 席别", 165, "w"),
+            ("status", "当前状态", 92, "center"),
+            ("detail", "最近信息", 235, "w"),
+            ("updated", "更新时间", 72, "center"),
         )
         for key, title, width, anchor in specs:
             self.task_tree.heading(key, text=title)
@@ -1081,7 +1771,64 @@ class App(tk.Tk):
         scrollbar = ttk.Scrollbar(holder, orient="vertical", command=self.task_tree.yview)
         self.task_tree.configure(yscrollcommand=scrollbar.set)
         scrollbar.pack(side="right", fill="y")
-        self.task_tree.pack(side="left", fill="both", expand=True)
+        self.task_tree.pack(side="left", fill="both", expand=True, pady=(0, 8))
+        self.task_tree.tag_configure("success", background="#F0FDF4")
+        self.task_tree.tag_configure("warn", background="#FFFBEB")
+        self.task_tree.tag_configure("error", background="#FEF2F2")
+        self.task_tree.tag_configure("muted", background="#F8FAFC")
+
+    def _build_accounts_tab(self):
+        top_card = Card(self.tab_accounts, padding=(18, 14))
+        top_card.pack(fill="x", pady=(0, 10))
+        top_row = tk.Frame(top_card.body, bg=SURFACE)
+        top_row.pack(fill="x")
+        left = tk.Frame(top_row, bg=SURFACE)
+        left.pack(side="left", fill="x", expand=True)
+        tk.Label(
+            left, text="登录状态", bg=SURFACE, fg=TEXT,
+            font=("Microsoft YaHei UI", 11, "bold"),
+        ).pack(anchor="w")
+        tk.Label(
+            left, textvariable=self.login_var, bg=SURFACE, fg=TEXT_SECONDARY,
+            font=("Microsoft YaHei UI", 10, "bold"),
+        ).pack(anchor="w", pady=(4, 0))
+        tk.Label(
+            left, text="登录后点右上角「检查登录」，会同时刷新每个账号的有效状态和乘车人联系人。",
+            bg=SURFACE, fg=MUTED, font=("Microsoft YaHei UI", 9),
+        ).pack(anchor="w", pady=(3, 0))
+        self.manage_btn = ttk.Button(
+            top_row, text="管理本地账号", command=self.open_account_manager, style="Soft.TButton",
+        )
+        self.manage_btn.pack(side="right", padx=(10, 0))
+
+        accounts_card = Card(self.tab_accounts, padding=(18, 14))
+        accounts_card.pack(fill="both", expand=True, pady=(0, 10))
+        tk.Label(
+            accounts_card.body, text="本次参与的账号", bg=SURFACE, fg=TEXT,
+            font=("Microsoft YaHei UI", 11, "bold"),
+        ).pack(anchor="w")
+        tk.Label(
+            accounts_card.body,
+            text="勾选要参与抢票的账号。每个账号可以绑定一份独立行程；未绑定的账号跟随主界面当前行程。",
+            bg=SURFACE, fg=MUTED, font=("Microsoft YaHei UI", 9), justify="left",
+        ).pack(anchor="w", pady=(2, 10))
+        self.account_inner = tk.Frame(accounts_card.body, bg=SURFACE)
+        self.account_inner.pack(fill="both", expand=True)
+
+        rules_card = Card(self.tab_accounts, padding=(18, 11))
+        rules_card.pack(fill="x")
+        rules_row = tk.Frame(rules_card.body, bg=SURFACE)
+        rules_row.pack(fill="x")
+        tk.Label(
+            rules_row, text="账号规则", bg=SURFACE, fg=TEXT,
+            font=("Microsoft YaHei UI", 9, "bold"),
+        ).pack(side="left", anchor="n")
+        tk.Label(
+            rules_row,
+            text="一个 12306 账号对应一个本地账号名。登录凭证仅保存在本机；移除本地账号不会注销 12306，也不会删除订单记录。",
+            bg=SURFACE, fg=MUTED, font=("Microsoft YaHei UI", 9), justify="left",
+            wraplength=720,
+        ).pack(side="left", padx=(14, 0), anchor="w")
 
     def _contact_wheel(self, event):
         delta = -1 if event.delta > 0 else 1
@@ -1092,18 +1839,24 @@ class App(tk.Tk):
     def _render_seat_list(self):
         self.seat_listbox.delete(0, "end")
         for index, seat in enumerate(self.selected_seats, 1):
-            self.seat_listbox.insert("end", "%d. %s" % (index, seat))
+            self.seat_listbox.insert("end", "%02d    %s" % (index, seat))
+        available = [seat for seat in SEAT_CHOICES if seat not in self.selected_seats]
+        if self.add_seat_var.get() not in available:
+            self.add_seat_var.set(available[0] if available else "")
+        self._update_dock_summary()
 
     def _add_seat(self):
         seat = self.add_seat_var.get()
         if not seat:
+            return
+        if seat not in SEAT_CHOICES:
+            self.state_var.set("请选择要添加的席别")
             return
         if seat in self.selected_seats:
             self.state_var.set("该席别已在优先级列表中")
             return
         self.selected_seats.append(seat)
         self._render_seat_list()
-        self.add_seat_var.set("")
 
     def _move_seat(self, direction: int):
         selection = self.seat_listbox.curselection()
@@ -1132,10 +1885,18 @@ class App(tk.Tk):
         if names is None:
             names = list(self.contact_vars)
         if not names:
-            ttk.Label(
-                self.contact_inner, style="Muted.TLabel",
-                text="尚未加载联系人。请先在上方检查登录，登录有效账号的联系人会显示在这里。",
-            ).grid(row=0, column=0, sticky="w", pady=8)
+            empty = tk.Frame(self.contact_inner, bg=SURFACE)
+            empty.grid(row=0, column=0, sticky="ew", pady=26)
+            tk.Label(
+                empty, text="还没有加载联系人", bg=SURFACE, fg=TEXT,
+                font=("Microsoft YaHei UI", 11, "bold"),
+            ).pack()
+            tk.Label(
+                empty,
+                text="点右上角「检查登录」。登录有效后，12306 账号里的乘车人会显示在这里。",
+                bg=SURFACE, fg=MUTED, font=("Microsoft YaHei UI", 9),
+                wraplength=430, justify="center",
+            ).pack(pady=(5, 0))
             self.contact_canvas.yview_moveto(0)
             return
         old_selected = {name: var.get() for name, var in self.contact_vars.items()}
@@ -1147,14 +1908,20 @@ class App(tk.Tk):
             type_var = tk.StringVar(value=old_types.get(name, "成人票"))
             self.contact_vars[name] = selected
             self.contact_ticket_vars[name] = type_var
-            item = ttk.Frame(self.contact_inner, style="Card.TFrame")
+            item = tk.Frame(
+                self.contact_inner, bg=ROW_BG, highlightbackground=BORDER, highlightthickness=1,
+            )
             item.grid(row=row, column=0, sticky="ew", pady=3, padx=2)
-            ttk.Checkbutton(item, text=name, variable=selected).pack(side="left")
-            ttk.Label(item, text="票种", style="Card.TLabel").pack(side="right", padx=(6, 4))
+            content = tk.Frame(item, bg=ROW_BG)
+            content.pack(fill="x", padx=12, pady=7)
+            ttk.Checkbutton(
+                content, text=name, variable=selected, style="Row.TCheckbutton",
+            ).pack(side="left")
             ttk.Combobox(
-                item, textvariable=type_var, values=TICKET_OPTIONS,
+                content, textvariable=type_var, values=TICKET_OPTIONS,
                 state="readonly", width=13,
             ).pack(side="right")
+            ttk.Label(content, text="票种", style="RowMuted.TLabel").pack(side="right", padx=(6, 4))
         self.contact_inner.columnconfigure(0, weight=1)
         self.contact_canvas.yview_moveto(0)
 
@@ -1180,48 +1947,80 @@ class App(tk.Tk):
             child.destroy()
         self.account_btns = {}
         if not self.accounts:
-            ttk.Label(
-                self.account_inner, style="Muted.TLabel",
-                text="还没有账号，点击左侧「扫码登录 / 刷新账号」添加。",
-            ).pack(side="left")
+            empty = tk.Frame(self.account_inner, bg=SURFACE)
+            empty.pack(pady=26)
+            tk.Label(
+                empty, text="还没有登录账号", bg=SURFACE, fg=TEXT,
+                font=("Microsoft YaHei UI", 12, "bold"),
+            ).pack()
+            tk.Label(
+                empty,
+                text="先点右上角「扫码登录」，用 12306 App 扫码并确认；登录成功后会自动检查登录状态。",
+                bg=SURFACE, fg=MUTED, font=("Microsoft YaHei UI", 9),
+                wraplength=440, justify="center",
+            ).pack(pady=(5, 12))
+            ttk.Button(
+                empty, text="立即扫码登录", command=self.open_qr_dialog, style="Accent.TButton",
+            ).pack()
             return
+        status_colors = {
+            "有效": (GREEN_SOFT, GREEN_DARK),
+            "失效": (RED_SOFT, RED_DARK),
+            "检查失败": (RED_SOFT, RED_DARK),
+        }
         for name, _ in self.accounts:
             status = self.account_status.get(name, "未检查")
             var = self.account_vars.setdefault(name, tk.BooleanVar(value=True))
-            row = ttk.Frame(self.account_inner, style="Card.TFrame")
-            row.pack(fill="x", pady=2)
+            row = tk.Frame(
+                self.account_inner, bg=ROW_BG, highlightbackground=BORDER, highlightthickness=1,
+            )
+            row.pack(fill="x", pady=4)
+            content = tk.Frame(row, bg=ROW_BG)
+            content.pack(fill="x", padx=12, pady=9)
+            actions = tk.Frame(content, bg=ROW_BG)
+            actions.pack(side="right", padx=(10, 0))
+            info = tk.Frame(content, bg=ROW_BG)
+            info.pack(side="left", fill="x", expand=True)
+            top_line = tk.Frame(info, bg=ROW_BG)
+            top_line.pack(anchor="w", fill="x")
             btn = ttk.Checkbutton(
-                row, text="%s  [%s]" % (name, status), variable=var
+                top_line, text=name, variable=var, style="Account.TCheckbutton",
             )
             btn.pack(side="left")
             self.account_btns[name] = btn
+            badge_bg, badge_fg = status_colors.get(status, ("#F1F5F9", MUTED))
+            tk.Label(
+                top_line, text=status, bg=badge_bg, fg=badge_fg,
+                font=("Microsoft YaHei UI", 8, "bold"), padx=8, pady=2,
+            ).pack(side="left", padx=(8, 0))
             bound = self.account_targets.get(name)
             if bound is not None:
-                ttk.Label(
-                    row, text="→ 独立行程：" + _target_binding_summary(bound),
-                    style="Card.TLabel",
-                ).pack(side="left", padx=(12, 0))
+                tk.Label(
+                    info, text="独立行程：" + _target_binding_summary(bound),
+                    bg=ROW_BG, fg=MUTED, font=("Microsoft YaHei UI", 9),
+                    anchor="w", justify="left", wraplength=470,
+                ).pack(anchor="w", padx=(24, 0), pady=(4, 0))
                 ttk.Button(
-                    row, text="载入", width=4,
+                    actions, text="载入", style="Small.TButton",
                     command=lambda account=name: self.load_account_target(account),
-                ).pack(side="right", padx=(3, 0))
+                ).pack(side="left", padx=(4, 0))
                 ttk.Button(
-                    row, text="解除绑定",
+                    actions, text="重新绑定当前", style="Small.TButton",
+                    command=lambda account=name: self.bind_current_target(account),
+                ).pack(side="left", padx=(4, 0))
+                ttk.Button(
+                    actions, text="解除绑定", style="SmallDanger.TButton",
                     command=lambda account=name: self.unbind_account_target(account),
-                ).pack(side="right", padx=(3, 0))
-                ttk.Button(
-                    row, text="重新绑定当前",
-                    command=lambda account=name: self.bind_current_target(account),
-                ).pack(side="right", padx=(3, 0))
+                ).pack(side="left", padx=(4, 0))
             else:
-                ttk.Label(
-                    row, text="→ 使用主界面行程（未单独绑定）",
-                    style="Muted.TLabel",
-                ).pack(side="left", padx=(12, 0))
+                tk.Label(
+                    info, text="使用主界面当前行程（未单独绑定）",
+                    bg=ROW_BG, fg=MUTED, font=("Microsoft YaHei UI", 9), anchor="w",
+                ).pack(anchor="w", padx=(24, 0), pady=(4, 0))
                 ttk.Button(
-                    row, text="绑定当前行程",
+                    actions, text="绑定当前行程", style="SmallAccent.TButton",
                     command=lambda account=name: self.bind_current_target(account),
-                ).pack(side="right")
+                ).pack(side="left")
 
     # ---------------- 事件泵 ----------------
 
@@ -1248,9 +2047,30 @@ class App(tk.Tk):
         self.after(120, self._drain_events)
 
     def _append_log(self, line: str):
+        upper = line.upper()
+        if any(word in line for word in ("失败", "异常", "失效", "错误")) or " ERROR " in upper:
+            tag = "error"
+        elif any(word in line for word in ("待核对", "警告", "退避", "重试")) or " WARNING " in upper:
+            tag = "warn"
+        elif any(word in line for word in ("成功", "有效", "通过")):
+            tag = "success"
+        else:
+            tag = "info"
         self.log_box.configure(state="normal")
-        self.log_box.insert("end", line + "\n")
+        self.log_box.insert("end", line + "\n", tag)
         self.log_box.see("end")
+        self.log_box.configure(state="disabled")
+
+    def _copy_logs(self):
+        text = self.log_box.get("1.0", "end-1c")
+        self.clipboard_clear()
+        self.clipboard_append(text)
+        if not self._is_busy():
+            self.state_var.set("已复制运行日志到剪贴板")
+
+    def _clear_log_view(self):
+        self.log_box.configure(state="normal")
+        self.log_box.delete("1.0", "end")
         self.log_box.configure(state="disabled")
 
     def log(self, message: str, account: str = ""):
@@ -1371,11 +2191,11 @@ class App(tk.Tk):
         self.login_var.set("登录态：%d/%d 个账号有效" % (ok, total))
         if archived_count:
             self.state_var.set(
-                "登录检查完成；已归档 %d 个重复本地账号，可在「席别优先级与乘车人」中逐人选择票种"
+                "登录检查完成；已归档 %d 个重复本地账号，可在「席别与乘车人」中逐人选择票种"
                 % archived_count
             )
         else:
-            self.state_var.set("登录检查完成，可在「席别优先级与乘车人」中逐人选择票种")
+            self.state_var.set("登录检查完成，可在「席别与乘车人」中逐人选择票种")
         self._checking_login = False
         self._update_controls()
         if self._close_when_done and not self._running:
@@ -1384,7 +2204,10 @@ class App(tk.Tk):
     # ---------------- 选票偏好 ----------------
 
     def _collect(self, mode: str):
-        return _build_target(self._preference_snapshot(), self.stations, mode)
+        return _build_target(
+            self._preference_snapshot(), self.stations, mode,
+            alias_rules=self.station_alias_rules,
+        )
 
     def _build_target_for_account(self, name: str, mode: str, base_snapshot=None):
         bound = self.account_targets.get(name)
@@ -1397,7 +2220,9 @@ class App(tk.Tk):
             snapshot["presale_days"] = int(self.sale_cfg.get("presale_days", 15) or 15)
         else:
             snapshot = base_snapshot if base_snapshot is not None else self._preference_snapshot()
-        target, _ = _build_target(snapshot, self.stations, mode)
+        target, _ = _build_target(
+            snapshot, self.stations, mode, alias_rules=self.station_alias_rules
+        )
         return target
 
     def _preference_snapshot(self, *, include_bindings: bool = True) -> dict:
@@ -1474,7 +2299,9 @@ class App(tk.Tk):
             return
         snapshot = self._preference_snapshot(include_bindings=False)
         try:
-            _build_target(snapshot, self.stations, MODE_BUY)
+            _build_target(
+                snapshot, self.stations, MODE_BUY, alias_rules=self.station_alias_rules
+            )
         except ValueError as exc:
             messagebox.showwarning("当前行程需调整", str(exc), parent=self)
             return
@@ -1624,7 +2451,11 @@ class App(tk.Tk):
             return
         chosen = self._chosen_accounts()
         if not chosen:
-            messagebox.showwarning("没有账号", "至少勾选一个账号用于开售抢票", parent=self)
+            messagebox.showwarning(
+                "还没有可用账号",
+                "请先点右上角「扫码登录」，登录并勾选要参与的账号后再使用开售抢票。",
+                parent=self,
+            )
             return
         base_snapshot = self._preference_snapshot()
         try:
@@ -1650,7 +2481,11 @@ class App(tk.Tk):
             return
         chosen = self._chosen_accounts()
         if not chosen:
-            messagebox.showwarning("没有账号", "至少勾选一个账号用于查询余票", parent=self)
+            messagebox.showwarning(
+                "还没有可用账号",
+                "请先点右上角「扫码登录」，登录并勾选要参与的账号后再查询余票。",
+                parent=self,
+            )
             return
         self._save_preferences()
         self._previewing = True
@@ -1669,18 +2504,35 @@ class App(tk.Tk):
             sess = RailSession(cookie, background_interval=3.0, transaction_interval=0.5)
             sess.bootstrap()
             query_url = discover_query_path(sess)
-            tickets, _ = query(
-                sess, target.train_date, target.from_code, target.to_code, query_url
-            )
-            candidates = list_candidates(
-                tickets, target.trains, target.seats,
-                passenger_count=max(1, len(target.passengers)),
-                exclude_trains=target.exclude_trains,
-                train_types=target.train_types,
-                depart_from=target.depart_from, depart_to=target.depart_to,
-                arrive_from=target.arrive_from, arrive_to=target.arrive_to,
-                sort_by=target.sort_by,
-            )
+            candidates = []
+            for route in target.route_options():
+                tickets, _ = query(
+                    sess, target.train_date, route.from_code, route.to_code, query_url
+                )
+                matched_tickets = [
+                    ticket for ticket in tickets
+                    if ticket_matches_route(ticket, route.from_code, route.to_code)
+                ]
+                found = list_candidates(
+                    matched_tickets, target.trains, target.seats,
+                    passenger_count=max(1, len(target.passengers)),
+                    exclude_trains=target.exclude_trains,
+                    train_types=target.train_types,
+                    depart_from=target.depart_from, depart_to=target.depart_to,
+                    arrive_from=target.arrive_from, arrive_to=target.arrive_to,
+                    sort_by=target.sort_by,
+                )
+                if not found:
+                    continue
+                for ticket, seat in found:
+                    item = dict(ticket)
+                    item["_route_label"] = route.label
+                    item["_route_changed"] = (
+                        route.from_code != target.from_code
+                        or route.to_code != target.to_code
+                    )
+                    candidates.append((item, seat))
+                break
             self.events.put(("preview_done", (candidates, None, target)))
         except AuthExpired as exc:
             self.events.put(("preview_done", (None, "登录态失效：" + redact_text(exc), target)))
@@ -1729,8 +2581,15 @@ class App(tk.Tk):
             self.train_type_vars[type_code].set(True)
         self._render_seat_list()
         self._save_preferences()
-        self.state_var.set("已应用所选票：%s %s（优先车次与席别已更新）" % (code, seat))
-        self.log("已应用所选票：%s %s；点「开始抢票」后优先按此车次席别匹配" % (code, seat))
+        route_label = str(ticket.get("_route_label") or "").strip()
+        route_note = (" · " + route_label) if route_label else ""
+        self.state_var.set(
+            "已应用所选票：%s %s%s（优先车次与席别已更新）" % (code, seat, route_note)
+        )
+        self.log(
+            "已应用所选票：%s %s%s；点「开始抢票」后优先按此车次席别匹配"
+            % (code, seat, route_note)
+        )
         bound = [name for name, _ in self._chosen_accounts() if name in self.account_targets]
         if bound:
             self.log(
@@ -1750,7 +2609,11 @@ class App(tk.Tk):
             return
         chosen = self._chosen_accounts()
         if not chosen:
-            messagebox.showwarning("没有账号", "至少勾选一个账号", parent=self)
+            messagebox.showwarning(
+                "还没有可用账号",
+                "请先点右上角「扫码登录」，登录并勾选要参与的账号后再开始。",
+                parent=self,
+            )
             return
         base_snapshot = self._preference_snapshot()
         try:
@@ -1841,10 +2704,7 @@ class App(tk.Tk):
                 account=job.account_name,
             )
         self._competition.start()
-        try:
-            self.notebook.select(self.tab_tasks)
-        except tk.TclError:
-            pass
+        self._show_page("tasks")
         if mode == MODE_SALE:
             self.after(200, self._tick_sale_status)
 
@@ -1856,7 +2716,7 @@ class App(tk.Tk):
         for job in jobs:
             target = job.target
             route = "%s→%s" % (target.from_station, target.to_station)
-            trains = ",".join(target.trains) if target.trains else "车次按排序"
+            trains = ",".join(target.trains) if target.trains else "自动选车"
             target_text = "%s / %s" % (trains, "/".join(target.seats))
             values = (
                 job.account_name, route, target.train_date, target_text,
@@ -1877,6 +2737,21 @@ class App(tk.Tk):
         for row in self.task_rows.values():
             state = row.get("status") or "未知"
             counts[state] = counts.get(state, 0) + 1
+        terminal = {"已下单", "待核对", "登录失效", "达到上限", "异常", "已停止", "验证通过"}
+        active = sum(
+            1 for row in self.task_rows.values()
+            if (row.get("status") or "未知") not in terminal
+        )
+        ordered = sum(1 for row in self.task_rows.values() if row.get("status") == "已下单")
+        attention = sum(
+            1 for row in self.task_rows.values()
+            if row.get("status") in {"待核对", "登录失效", "达到上限", "异常"}
+        )
+        if hasattr(self, "metric_vars"):
+            self.metric_vars["total"].set(str(len(self.task_rows)))
+            self.metric_vars["active"].set(str(active))
+            self.metric_vars["success"].set(str(ordered))
+            self.metric_vars["attention"].set(str(attention))
         targets = len({job.target for job in self.job_by_id.values()})
         detail = "；".join("%s %d" % item for item in counts.items())
         prefix = "本次运行已结束" if final else "本次运行"
@@ -1884,6 +2759,18 @@ class App(tk.Tk):
             "%s：%d 个账号，%d 个行程%s"
             % (prefix, len(self.task_rows), targets, ("｜" + detail) if detail else "")
         )
+
+    @staticmethod
+    def _task_row_tag(state: str) -> str:
+        if state in {"已下单", "验证通过"}:
+            return "success"
+        if state in {"待核对", "达到上限"}:
+            return "warn"
+        if state in {"登录失效", "异常"}:
+            return "error"
+        if state in {"已停止", "正在停止"}:
+            return "muted"
+        return ""
 
     def _on_task_status(self, payload):
         job_id, state, detail = payload
@@ -1900,7 +2787,8 @@ class App(tk.Tk):
             values[4] = row["status"]
             values[5] = row["detail"][:180]
             values[6] = time.strftime("%H:%M:%S")
-            self.task_tree.item(job_id, values=values)
+            tag = self._task_row_tag(row["status"])
+            self.task_tree.item(job_id, values=values, tags=(tag,) if tag else ())
             self.task_tree.see(job_id)
         self._refresh_task_summary(final=False)
 
@@ -1909,7 +2797,7 @@ class App(tk.Tk):
             return
         selection = self.task_tree.selection()
         if not selection:
-            messagebox.showinfo("停止所选账号", "请先在任务状态表中选择一个账号。", parent=self)
+            messagebox.showinfo("停止所选账号", "请先在「实时任务」表中选择一个账号。", parent=self)
             return
         job_id = selection[0]
         row = self.task_rows.get(job_id)
@@ -2132,92 +3020,161 @@ class SaleModeDialog(tk.Toplevel):
         self.window_var = tk.StringVar(value="%g" % float(cfg["sale_window_seconds"]))
         self.interval_var = tk.StringVar(value="%g" % float(cfg["sale_interval"]))
 
-        header = tk.Frame(self, bg=NAVY, height=62)
+        header = tk.Frame(self, bg=NAVY, height=64)
         header.pack(fill="x")
         header.pack_propagate(False)
         tk.Label(
-            header, text="开售模式 · 让工具替你守到开售那一刻",
-            bg=NAVY, fg="white", font=("Microsoft YaHei UI", 14, "bold"),
-        ).pack(side="left", padx=18, pady=14)
+            header, text="开售抢票", bg=NAVY, fg="white",
+            font=("Microsoft YaHei UI", 15, "bold"),
+        ).pack(side="left", padx=(22, 0), pady=16)
+        tk.Label(
+            header, text="确定起售时间，到点自动查票，开售后继续捡漏", bg=NAVY,
+            fg="#BFDBFE", font=("Microsoft YaHei UI", 9),
+        ).pack(side="left", padx=(12, 0), pady=(22, 12))
 
-        card = ttk.Frame(self, style="Card.TFrame", padding=18)
-        card.pack(fill="both", expand=True, padx=14, pady=12)
-        ttk.Label(
-            card, style="Card.TLabel",
-            text="目标行程：%s → %s   %s   共 %d 位乘车人" % (
+        card = Card(self, padding=(22, 18))
+        card.pack(fill="both", expand=True, padx=16, pady=14)
+        body = card.body
+
+        trip_strip = tk.Frame(body, bg=PRIMARY_SOFT)
+        trip_strip.pack(fill="x")
+        tk.Label(
+            trip_strip, text="目标行程", bg=PRIMARY_SOFT, fg=PRIMARY_DARK,
+            font=("Microsoft YaHei UI", 9, "bold"), padx=12, pady=10,
+        ).pack(side="left")
+        tk.Label(
+            trip_strip,
+            text="%s → %s   ·   %s   ·   共 %d 位乘车人" % (
                 target.from_station, target.to_station,
                 target.train_date, len(target.passengers),
             ),
+            bg=PRIMARY_SOFT, fg=TEXT, font=("Microsoft YaHei UI", 11, "bold"),
+        ).pack(side="left", padx=(4, 12), pady=10)
+
+        tk.Label(
+            body, text="起售时间", bg=SURFACE, fg=TEXT,
             font=("Microsoft YaHei UI", 11, "bold"),
-        ).grid(row=0, column=0, columnspan=5, sticky="w", pady=(0, 12))
+        ).pack(anchor="w", pady=(16, 8))
+        schedule = tk.Frame(body, bg=SURFACE)
+        schedule.pack(fill="x")
+        for column in range(3):
+            schedule.grid_columnconfigure(column, weight=1, uniform="sale_schedule")
 
-        ttk.Label(card, text="出发站起售时间", style="Card.TLabel").grid(
-            row=1, column=0, sticky="w", pady=6
-        )
-        self.sale_time_picker = TimePicker(card, self.sale_time_var)
-        self.sale_time_picker.grid(row=1, column=1, sticky="w", padx=(10, 8), pady=6)
-        ttk.Label(card, text="（例如北京南 12:45，以 12306 公布为准）", style="Muted.TLabel").grid(
-            row=1, column=2, columnspan=2, sticky="w", pady=6
-        )
+        time_col = tk.Frame(schedule, bg=SURFACE)
+        time_col.grid(row=0, column=0, sticky="nw", padx=(0, 16))
+        tk.Label(
+            time_col, text="出发站起售时间", bg=SURFACE, fg=TEXT_SECONDARY,
+            font=("Microsoft YaHei UI", 9, "bold"),
+        ).pack(anchor="w")
+        self.sale_time_picker = TimePicker(time_col, self.sale_time_var)
+        self.sale_time_picker.pack(anchor="w", pady=(6, 0))
+        tk.Label(
+            time_col, text="以 12306 公布为准，例如北京南 12:45。", bg=SURFACE,
+            fg=MUTED, font=("Microsoft YaHei UI", 8),
+        ).pack(anchor="w", pady=(5, 0))
         ttk.Button(
-            card, text="12306 起售时间查询",
+            time_col, text="查询 12306 起售时间", style="SmallAccent.TButton",
             command=lambda: webbrowser.open("https://www.12306.cn/index/view/infos/sale_time.html"),
-        ).grid(row=1, column=4, sticky="e", padx=(8, 0), pady=6)
+        ).pack(anchor="w", pady=(7, 0))
 
-        ttk.Label(card, text="开售日期", style="Card.TLabel").grid(
-            row=2, column=0, sticky="w", pady=6
+        date_col = tk.Frame(schedule, bg=SURFACE)
+        date_col.grid(row=0, column=1, sticky="nw", padx=(0, 16))
+        tk.Label(
+            date_col, text="开售日期", bg=SURFACE, fg=TEXT_SECONDARY,
+            font=("Microsoft YaHei UI", 9, "bold"),
+        ).pack(anchor="w")
+        ttk.Entry(date_col, textvariable=self.sale_date_var, width=16).pack(
+            anchor="w", pady=(6, 0),
         )
-        ttk.Entry(card, textvariable=self.sale_date_var, width=14).grid(
-            row=2, column=1, sticky="w", padx=(10, 8), pady=6
-        )
-        ttk.Label(card, text="提前", style="Card.TLabel").grid(row=2, column=2, sticky="e", pady=6)
-        ttk.Spinbox(card, from_=1, to=60, textvariable=self.presale_days_var, width=5).grid(
-            row=2, column=3, sticky="w", padx=4, pady=6
-        )
-        ttk.Label(card, text="天", style="Card.TLabel").grid(row=2, column=4, sticky="w", pady=6)
+        tk.Label(
+            date_col, text="默认 = 乘车日期 − 提前天数，可直接修改。", bg=SURFACE,
+            fg=MUTED, font=("Microsoft YaHei UI", 8), justify="left",
+        ).pack(anchor="w", pady=(5, 0))
 
+        days_col = tk.Frame(schedule, bg=SURFACE)
+        days_col.grid(row=0, column=2, sticky="nw")
+        tk.Label(
+            days_col, text="预售期提前天数", bg=SURFACE, fg=TEXT_SECONDARY,
+            font=("Microsoft YaHei UI", 9, "bold"),
+        ).pack(anchor="w")
+        days_row = tk.Frame(days_col, bg=SURFACE)
+        days_row.pack(anchor="w", pady=(6, 0))
+        ttk.Spinbox(
+            days_row, from_=1, to=60, textvariable=self.presale_days_var, width=6,
+        ).pack(side="left")
+        tk.Label(
+            days_row, text="天", bg=SURFACE, fg=TEXT_SECONDARY,
+            font=("Microsoft YaHei UI", 9),
+        ).pack(side="left", padx=(6, 10))
         ttk.Button(
-            card, text="按乘车日期提前天数重算",
-            command=self._recalculate_date,
-        ).grid(row=3, column=1, columnspan=2, sticky="w", padx=(10, 0), pady=(0, 8))
-        ttk.Label(
-            card, style="Muted.TLabel", wraplength=430, justify="left",
-            text="默认开售日期 = 乘车日期 − 提前天数；预售期按官方口径可能相差一天，请直接修改上面的日期。",
-        ).grid(row=3, column=2, columnspan=3, sticky="w", pady=(0, 8))
+            days_row, text="重算日期", style="Small.TButton", command=self._recalculate_date,
+        ).pack(side="left")
+        tk.Label(
+            days_col, text="官方口径可能相差一天，请以 12306 公告为准。", bg=SURFACE,
+            fg=MUTED, font=("Microsoft YaHei UI", 8),
+        ).pack(anchor="w", pady=(5, 0))
 
-        timing = ttk.LabelFrame(card, text="待命与冲刺节奏（秒）", padding=10)
-        timing.grid(row=4, column=0, columnspan=5, sticky="ew", pady=(4, 10))
-        ttk.Label(timing, text="开售前提前", style="Card.TLabel").grid(row=0, column=0, sticky="w")
-        ttk.Spinbox(timing, from_=0, to=600, textvariable=self.lead_var, width=7).grid(
-            row=0, column=1, padx=(5, 12)
-        )
-        ttk.Label(timing, text="秒开始查票；开售冲刺", style="Card.TLabel").grid(row=0, column=2, sticky="w")
-        ttk.Spinbox(timing, from_=10, to=1800, textvariable=self.window_var, width=7).grid(
-            row=0, column=3, padx=(5, 12)
-        )
-        ttk.Label(timing, text="秒；冲刺查票间隔", style="Card.TLabel").grid(row=0, column=4, sticky="w")
-        ttk.Spinbox(timing, from_=3, to=30, increment=0.5,
-                    textvariable=self.interval_var, width=6).grid(row=0, column=5, padx=(5, 0))
-        ttk.Label(timing, text="秒（最低 3 秒，遇限流自动退避）", style="Muted.TLabel").grid(
-            row=1, column=0, columnspan=6, sticky="w", pady=(6, 0)
-        )
+        timing_head = tk.Frame(body, bg=SURFACE)
+        timing_head.pack(fill="x", pady=(18, 6))
+        tk.Label(
+            timing_head, text="待命与冲刺节奏", bg=SURFACE, fg=TEXT,
+            font=("Microsoft YaHei UI", 11, "bold"),
+        ).pack(side="left")
+        tk.Label(
+            timing_head, text="单位：秒；冲刺间隔最低 3 秒，遇到限流会自动退避。",
+            bg=SURFACE, fg=MUTED, font=("Microsoft YaHei UI", 9),
+        ).pack(side="left", padx=(10, 0))
+
+        timing = tk.Frame(body, bg=SURFACE_ALT, highlightbackground=BORDER, highlightthickness=1)
+        timing.pack(fill="x")
+        timing_inner = tk.Frame(timing, bg=SURFACE_ALT)
+        timing_inner.pack(fill="x", padx=14, pady=11)
+        for label, variable, low, high, increment, suffix in (
+            ("开售前提前查票", self.lead_var, 0, 600, 1, "秒"),
+            ("开售冲刺时长", self.window_var, 10, 1800, 1, "秒"),
+            ("冲刺查票间隔", self.interval_var, 3, 30, 0.5, "秒"),
+        ):
+            group = tk.Frame(timing_inner, bg=SURFACE_ALT)
+            group.pack(side="left", padx=(0, 28))
+            tk.Label(
+                group, text=label, bg=SURFACE_ALT, fg=TEXT_SECONDARY,
+                font=("Microsoft YaHei UI", 9, "bold"),
+            ).pack(anchor="w")
+            row = tk.Frame(group, bg=SURFACE_ALT)
+            row.pack(anchor="w", pady=(5, 0))
+            ttk.Spinbox(
+                row, from_=low, to=high, increment=increment,
+                textvariable=variable, width=7,
+            ).pack(side="left")
+            tk.Label(
+                row, text=suffix, bg=SURFACE_ALT, fg=MUTED,
+                font=("Microsoft YaHei UI", 9),
+            ).pack(side="left", padx=(5, 0))
 
         self.plan_var = tk.StringVar(value="")
-        ttk.Label(
-            card, textvariable=self.plan_var, style="Card.TLabel",
-            wraplength=690, justify="left", font=("Microsoft YaHei UI", 10, "bold"),
-        ).grid(row=5, column=0, columnspan=5, sticky="w", pady=(2, 6))
-        ttk.Label(
-            card, style="Muted.TLabel", wraplength=690, justify="left",
-            text="提示：开售前请保持电脑唤醒、网络稳定、登录有效。到点后自动轮询并直接下单；"
-                 "遇到 429/403 会退避，不绕过验证码或风控。冲刺结束后继续常规监控捡漏。",
-        ).grid(row=6, column=0, columnspan=5, sticky="w", pady=(0, 8))
+        plan_box = tk.Frame(body, bg=PRIMARY_SOFT)
+        plan_box.pack(fill="x", pady=(14, 0))
+        tk.Label(
+            plan_box, text="计划预览", bg=PRIMARY_SOFT, fg=PRIMARY_DARK,
+            font=("Microsoft YaHei UI", 9, "bold"),
+        ).pack(anchor="w", padx=14, pady=(10, 2))
+        tk.Label(
+            plan_box, textvariable=self.plan_var, bg=PRIMARY_SOFT, fg=TEXT_SECONDARY,
+            wraplength=850, justify="left", anchor="w",
+            font=("Microsoft YaHei UI", 9),
+        ).pack(anchor="w", fill="x", padx=14, pady=(0, 10))
 
-        actions = ttk.Frame(card, style="Card.TFrame")
-        actions.grid(row=7, column=0, columnspan=5, sticky="ew", pady=(6, 0))
-        ttk.Button(actions, text="取消", command=self.destroy).pack(side="right")
+        actions = tk.Frame(body, bg=SURFACE)
+        actions.pack(fill="x", pady=(14, 0))
+        tk.Label(
+            actions, text="请保持电脑唤醒、网络稳定、登录有效；冲刺结束后继续常规监控。",
+            bg=SURFACE, fg=MUTED, font=("Microsoft YaHei UI", 8),
+        ).pack(side="left")
         ttk.Button(
-            actions, text="开始开售抢票", style="Sale.TButton", command=self._start,
+            actions, text="取消", command=self.destroy, style="Ghost.TButton",
+        ).pack(side="right")
+        ttk.Button(
+            actions, text="开始开售抢票", command=self._start, style="Sale.TButton",
         ).pack(side="right", padx=(0, 8))
 
         for variable in (
@@ -2230,8 +3187,8 @@ class SaleModeDialog(tk.Toplevel):
         self.update_idletasks()
         try:
             x = app.winfo_rootx() + max(20, (app.winfo_width() - 980) // 2)
-            y = app.winfo_rooty() + max(20, (app.winfo_height() - 690) // 2)
-            self.geometry("980x690+%d+%d" % (max(0, x), max(0, y)))
+            y = app.winfo_rooty() + max(20, (app.winfo_height() - 700) // 2)
+            self.geometry("980x700+%d+%d" % (max(0, x), max(0, y)))
         except tk.TclError:
             pass
         self.grab_set()
@@ -2319,37 +3276,68 @@ class PreviewDialog(tk.Toplevel):
         self.candidates = list(candidates)
         self.target = target
         self.title("可选票预览 · 选择你需要的票")
-        self.geometry("900x500")
-        self.minsize(760, 420)
+        self.geometry("920x620")
+        self.minsize(860, 540)
         self.configure(bg=BG)
         self.transient(app)
-        header = tk.Frame(self, bg=NAVY, height=60)
+        header = tk.Frame(self, bg=NAVY, height=64)
         header.pack(fill="x")
         header.pack_propagate(False)
         tk.Label(
-            header, text="%s → %s  %s" % (
+            header, text="可选票预览", bg=NAVY, fg="white",
+            font=("Microsoft YaHei UI", 15, "bold"),
+        ).pack(side="left", padx=(22, 0), pady=16)
+        tk.Label(
+            header, text="%s → %s   ·   %s" % (
                 target.from_station, target.to_station, target.train_date
             ),
-            bg=NAVY, fg="white", font=("Microsoft YaHei UI", 13, "bold"),
-        ).pack(side="left", padx=16, pady=12)
+            bg=NAVY, fg="#D6E4F7", font=("Microsoft YaHei UI", 10),
+        ).pack(side="left", padx=(14, 0), pady=(21, 12))
         tk.Label(
-            header, text="共 %d 个可购组合 · 双击或选中后应用" % len(self.candidates),
-            bg=NAVY, fg="#dbeafe", font=("Microsoft YaHei UI", 10),
-        ).pack(side="right", padx=16)
+            header, text="找到 %d 个可购组合" % len(self.candidates),
+            bg=PRIMARY, fg="white", font=("Microsoft YaHei UI", 9, "bold"),
+            padx=10, pady=4,
+        ).pack(side="right", padx=22)
 
-        body = ttk.Frame(self, style="Card.TFrame", padding=10)
-        body.pack(fill="both", expand=True, padx=12, pady=10)
-        columns = ("train", "depart", "arrive", "duration", "type", "seat", "count")
-        self.tree = ttk.Treeview(body, columns=columns, show="headings", selectmode="browse")
+        footer = tk.Frame(self, bg=BG)
+        footer.pack(side="bottom", fill="x", padx=18, pady=(0, 14))
+        tk.Label(
+            footer, text="应用后会把该车次设为优先车次，并把所选席别排到第一位。",
+            bg=BG, fg=MUTED, font=("Microsoft YaHei UI", 9),
+        ).pack(side="left")
+        ttk.Button(
+            footer, text="关闭", command=self.destroy, style="Ghost.TButton",
+        ).pack(side="right")
+        ttk.Button(
+            footer, text="使用所选车次和席别", command=self._apply_selected,
+            style="Accent.TButton",
+        ).pack(side="right", padx=(0, 8))
+
+        card = Card(self, padding=(18, 14))
+        card.pack(fill="both", expand=True, padx=16, pady=(14, 8))
+        info = tk.Frame(card.body, bg=PRIMARY_SOFT)
+        info.pack(fill="x", pady=(0, 10))
+        tk.Label(
+            info, text="点一行选中，再点右下角「使用所选车次和席别」；双击一行可直接应用。",
+            bg=PRIMARY_SOFT, fg=TEXT_SECONDARY, font=("Microsoft YaHei UI", 9),
+            padx=12, pady=8, anchor="w",
+        ).pack(fill="x")
+
+        holder = tk.Frame(card.body, bg=SURFACE)
+        holder.pack(fill="both", expand=True)
+        columns = ("train", "route", "depart", "arrive", "duration", "type", "seat", "count")
+        self.tree = ttk.Treeview(
+            holder, columns=columns, show="headings", selectmode="browse", height=8,
+        )
         headings = {
-            "train": ("车次", 100), "depart": ("出发", 90), "arrive": ("到达", 90),
-            "duration": ("历时", 90), "type": ("类型", 110),
-            "seat": ("席别", 100), "count": ("余票", 100),
+            "train": ("车次", 85), "route": ("实际到发站", 145), "depart": ("出发", 75),
+            "arrive": ("到达", 75), "duration": ("历时", 80), "type": ("类型", 105),
+            "seat": ("席别", 90), "count": ("余票", 70),
         }
         for column, (label, width) in headings.items():
             self.tree.heading(column, text=label)
             self.tree.column(column, width=width, anchor="center")
-        ybar = ttk.Scrollbar(body, orient="vertical", command=self.tree.yview)
+        ybar = ttk.Scrollbar(holder, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=ybar.set)
         ybar.pack(side="right", fill="y")
         self.tree.pack(side="left", fill="both", expand=True)
@@ -2358,6 +3346,9 @@ class PreviewDialog(tk.Toplevel):
             self.tree.insert(
                 "", "end", iid=str(index), values=(
                     ticket.get("train_code", ""),
+                    ticket.get("_route_label") or "%s→%s" % (
+                        target.from_station, target.to_station,
+                    ),
                     ticket.get("start_time", ""),
                     ticket.get("arrive_time", ""),
                     ticket.get("duration", ""),
@@ -2366,19 +3357,14 @@ class PreviewDialog(tk.Toplevel):
                 ),
             )
         self.tree.bind("<Double-1>", lambda event: self._apply_selected())
-
-        actions = ttk.Frame(self, style="TFrame")
-        actions.pack(fill="x", padx=12, pady=(0, 12))
-        ttk.Label(
-            actions, text="应用后会把该车次设为优先车次，并把所选席别排到第一位。",
-            foreground=MUTED,
-        ).pack(side="left")
-        ttk.Button(actions, text="关闭", command=self.destroy).pack(side="right")
-        ttk.Button(
-            actions, text="使用所选车次和席别", command=self._apply_selected,
-            style="Accent.TButton",
-        ).pack(side="right", padx=(0, 8))
         self.protocol("WM_DELETE_WINDOW", self.destroy)
+        self.update_idletasks()
+        try:
+            x = app.winfo_rootx() + max(20, (app.winfo_width() - 920) // 2)
+            y = app.winfo_rooty() + max(20, (app.winfo_height() - 620) // 2)
+            self.geometry("920x620+%d+%d" % (max(0, x), max(0, y)))
+        except tk.TclError:
+            pass
         self.grab_set()
 
     def _apply_selected(self):

@@ -157,6 +157,18 @@ def query(sess: RailSession, train_date: str, from_code: str, to_code: str,
     return tickets, str(data.get("c_url") or "")
 
 
+def ticket_matches_route(ticket: dict, from_code: str, to_code: str) -> bool:
+    """严格校验余票行的实际上/下车站电报码，缺失或不一致一律不进入候选。"""
+    actual_from = str(ticket.get("from_code") or "").strip().upper()
+    actual_to = str(ticket.get("to_code") or "").strip().upper()
+    expected_from = str(from_code or "").strip().upper()
+    expected_to = str(to_code or "").strip().upper()
+    return bool(
+        actual_from and actual_to and expected_from and expected_to
+        and actual_from == expected_from and actual_to == expected_to
+    )
+
+
 def train_type_key(train_code: str) -> str:
     """把车次归类为高铁/城际、动车、普速/其他。"""
     initial = str(train_code or "").strip().upper()[:1]

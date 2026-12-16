@@ -63,7 +63,9 @@ def build_assignment_jobs(config, accounts, stations, mode: str, selected=None):
     jobs = []
     assigned_selected: set[str] = set()
     for index, (target, names) in enumerate(zip(config.targets, config.target_accounts)):
-        resolved_target = resolve_station_codes(target, stations)
+        resolved_target = resolve_station_codes(
+            target, stations, getattr(config, "station_aliases", None)
+        )
         for name in names:
             if selected_set and name not in selected_set:
                 continue
@@ -136,7 +138,10 @@ def main(argv=None) -> int:
         config = load_config(args.config)
         accounts = resolve_cli_accounts(config, list_accounts(), args.account)
         stations = load_stations()
-        targets = [resolve_station_codes(target, stations) for target in config.targets]
+        targets = [
+            resolve_station_codes(target, stations, config.station_aliases)
+            for target in config.targets
+        ]
     except (ConfigError, TicketError, RuntimeError, KeyError) as exc:
         log.error("启动前检查失败：%s", redact_text(exc))
         return 2

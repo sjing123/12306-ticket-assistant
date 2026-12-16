@@ -1,0 +1,280 @@
+# -*- coding: utf-8 -*-
+import datetime
+import os
+import tempfile
+import threading
+import unittest
+from unittest.mock import MagicMock, patch
+
+import yaml
+
+from app import _build_target
+from domain import (
+    MODE_BUY, OUTCOME_ORDERED, TRAIN_TYPE_CODES, RunOutcome, RunnerJob, RuntimePolicy,
+    TripTarget,
+)
+from engine import AccountRunner, CommitGate, CriticalTracker
+from errors import ConfigError
+from query import ticket_matches_route
+from settings import load_config, resolve_station_codes
+from station_rules import (
+    StationAliasRules, parse_station_aliases, station_choices,
+)
+from state import OrderJournal
+
+
+STATIONS = {
+    "长沙": "CSQ",
+    "长沙南": "CWQ",
+    "长沙西": "RXQ",
+    "邵阳": "SYQ",
+    "邵阳北": "OVQ",
+}
+
+
+class DummyNotifier:
+    def __init__(self):
+        self.messages = []
+
+    def send(self, title, text):
+        self.messages.append((title, text))
+        return True
+
+
+class SimpleSession:
+    pass
+
+
+def _target(from_station, to_station, *, trains=(), passengers=("张三",)):
+    return TripTarget(
+        from_station, to_station, "", "", "2099-01-02",
+        trains=tuple(trains), seats=("二等座",), passengers=tuple(passengers),
+        max_retry=1,
+    )
+
+
+def _ticket(code, from_code, to_code, *, seats=("二等座",)):
+    return {
+        "train_code": code, "train_no": "T" + code, "secret_str": "secret-" + code,
+        "from_code": from_code, "to_code": to_code, "start_time": "09:00",
+        "arrive_time": "13:00", "duration": "04:00", "can_buy": "Y",
+        "seats": {seat: 5 for seat in seats},
+    }
+
+
+class StationRulesTest(unittest.TestCase):
+    def test_builtin_allowlist_is_explicit_and_endpoint_aware(self):
+        rules = StationAliasRules.default()
+        self.assertEqual(rules.aliases_for("departure", "长沙"), ("长沙南",))
+        self.assertEqual(rules.aliases_for("arrival", "长沙"), ("长沙南",))
+        self.assertEqual(rules.aliases_for("departure", "邵阳"), ())
+        self.assertEqual(rules.aliases_for("arrival", "邵阳"), ())
+        self.assertNotIn("邵阳北", str(rules))
+
+    def test_custom_rule_can_disable_or_add_one_endpoint_only(self):
+        rules = parse_station_aliases({"长沙": {"departure": []}})
+        self.assertEqual(rules.aliases_for("departure", "长沙"), ())
+        self.assertEqual(rules.aliases_for("arrival", "长沙"), ("长沙南",))
+        rules = parse_station_aliases({"武汉": {"departure": ["武汉东"]}})
+        self.assertEqual(rules.aliases_for("departure", "长沙"), ("长沙南",))
+        self.assertEqual(rules.aliases_for("departure", "武汉"), ("武汉东",))
+        self.assertEqual(rules.aliases_for("arrival", "武汉"), ())
+
+    def test_invalid_alias_config_is_rejected(self):
+        for raw in (
+            {"长沙": {"departure": "长沙南"}},
+            {"长沙": {"depature": ["长沙南"]}},
+            {"长沙": {"departure": ["长沙"]}},
+            {"长沙": {}},
+        ):
+            with self.assertRaises(ValueError):
+                parse_station_aliases(raw)
+
+    def test_station_choices_keep_primary_first(self):
+        choices = station_choices(
+            "长沙", "departure", StationAliasRules.default(), lambda name: STATIONS[name]
+        )
+        self.assertEqual(choices, (("长沙", "CSQ"), ("长沙南", "CWQ")))
+
+
+class RouteOptionTest(unittest.TestCase):
+    def test_changsha_to_shaoyang_allows_changshanan_origin_but_not_shaoyangbei(self):
+        target = resolve_station_codes(_target("长沙", "邵阳"), STATIONS)
+        options = target.route_options()
+        self.assertEqual([item.label for item in options], ["长沙→邵阳", "长沙南→邵阳"])
+        self.assertEqual([item.from_code for item in options], ["CSQ", "CWQ"])
+        self.assertTrue(all(item.to_station == "邵阳" for item in options))
+        self.assertTrue(all(item.to_code == "SYQ" for item in options))
+        self.assertNotIn("邵阳北", [item.to_station for item in options])
+        self.assertNotIn("OVQ", [item.to_code for item in options])
+
+    def test_shaoyang_to_changsha_never_rewrites_origin_to_shaoyangbei(self):
+        target = resolve_station_codes(_target("邵阳", "长沙"), STATIONS)
+        options = target.route_options()
+        self.assertEqual([item.label for item in options], ["邵阳→长沙", "邵阳→长沙南"])
+        self.assertTrue(all(item.from_station == "邵阳" for item in options))
+        self.assertTrue(all(item.from_code == "SYQ" for item in options))
+        self.assertNotIn("邵阳北", [item.from_station for item in options])
+        self.assertNotIn("OVQ", [item.from_code for item in options])
+
+    def test_no_alias_is_inferred_for_unlisted_station(self):
+        target = resolve_station_codes(_target("邵阳北", "长沙"), STATIONS)
+        options = target.route_options()
+        self.assertEqual([item.label for item in options], ["邵阳北→长沙", "邵阳北→长沙南"])
+        self.assertTrue(all(item.from_code == "OVQ" for item in options))
+
+    def test_ticket_row_codes_must_match_the_actual_route(self):
+        self.assertTrue(ticket_matches_route({"from_code": "CWQ", "to_code": "SYQ"}, "CWQ", "SYQ"))
+        self.assertFalse(ticket_matches_route({"from_code": "CSQ", "to_code": "OVQ"}, "CSQ", "SYQ"))
+        self.assertFalse(ticket_matches_route({"from_code": "CWQ", "to_code": "OVQ"}, "CWQ", "SYQ"))
+        self.assertFalse(ticket_matches_route({"from_code": "CWQ"}, "CWQ", "SYQ"))
+        self.assertFalse(ticket_matches_route({}, "CWQ", "SYQ"))
+
+    def test_desktop_target_builder_uses_same_whitelist(self):
+        def snapshot(origin, destination):
+            return {
+                "from_station": origin, "to_station": destination,
+                "train_date": (datetime.date.today() + datetime.timedelta(days=3)).strftime("%Y-%m-%d"),
+                "trains": "", "exclude_trains": "", "seats": ["二等座"],
+                "time_mode": "exact", "depart_enabled": False, "arrive_enabled": False,
+                "selected_passengers": ["张三"], "passenger_ticket_labels": {},
+                "train_types": list(TRAIN_TYPE_CODES),
+                "interval": "4", "max_orders": 0,
+            }
+
+        forward, _ = _build_target(snapshot("长沙", "邵阳"), STATIONS, MODE_BUY)
+        reverse, _ = _build_target(snapshot("邵阳", "长沙"), STATIONS, MODE_BUY)
+        self.assertEqual(
+            [item.label for item in forward.route_options()], ["长沙→邵阳", "长沙南→邵阳"]
+        )
+        self.assertEqual(
+            [item.label for item in reverse.route_options()], ["邵阳→长沙", "邵阳→长沙南"]
+        )
+
+
+class AliasConfigTest(unittest.TestCase):
+    def _cfg(self, station_aliases):
+        raw = {
+            "accounts": [],
+            "targets": [{
+                "from_station": "长沙", "to_station": "邵阳",
+                "train_date": "2099-01-02",
+            }],
+            "runtime": {"poll_interval": 4.0},
+            "station_aliases": station_aliases,
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "config.yaml")
+            with open(path, "w", encoding="utf-8") as fh:
+                yaml.safe_dump(raw, fh, allow_unicode=True)
+            return load_config(path, today=datetime.date(2026, 1, 1))
+
+    def test_station_aliases_are_loaded_and_merged(self):
+        cfg = self._cfg({"长沙": {"departure": []}})
+        self.assertEqual(cfg.station_aliases.aliases_for("departure", "长沙"), ())
+        self.assertEqual(cfg.station_aliases.aliases_for("arrival", "长沙"), ("长沙南",))
+
+    def test_invalid_station_aliases_raise_config_error(self):
+        with self.assertRaises(ConfigError):
+            self._cfg({"长沙": {"unknown": ["长沙南"]}})
+
+
+class EngineAliasRoutingTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.journal = OrderJournal(os.path.join(self.tmp.name, "orders.db"))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _runner(self, target, notifier=None):
+        job = RunnerJob("测试账号", "cookie", target, MODE_BUY)
+        return AccountRunner(
+            job,
+            RuntimePolicy(poll_interval=3.0, order_wait_timeout=1.0),
+            notifier or DummyNotifier(),
+            self.journal, CommitGate(True), CriticalTracker(), threading.Event(),
+            session_factory=lambda cookie: SimpleSession(),
+        )
+
+    def _run_loop(self, target, query_side_effect):
+        runner = self._runner(target)
+        runner._execute_order = MagicMock(return_value=RunOutcome(
+            OUTCOME_ORDERED, order_ids=("E1",), run_id=1,
+        ))
+        query_mock = MagicMock(side_effect=query_side_effect)
+        with patch.multiple(
+            "engine",
+            discover_query_path=MagicMock(return_value="https://example.invalid/query"),
+            query=query_mock,
+        ):
+            outcome = runner._poll_loop(SimpleSession())
+        return runner, query_mock, outcome
+
+    def test_forward_rogue_shaoyangbei_row_is_dropped_then_changshanan_fallback_used(self):
+        target = resolve_station_codes(_target("长沙", "邵阳"), STATIONS)
+        rogue = _ticket("G99", "CSQ", "OVQ")       # 声称长沙→邵阳北：必须丢弃
+        valid = _ticket("G2", "CWQ", "SYQ")        # 白名单允许的长沙南→邵阳
+        runner, query_mock, outcome = self._run_loop(
+            target, [([rogue], ""), ([valid], "")]
+        )
+        self.assertEqual(outcome.kind, OUTCOME_ORDERED)
+        codes = [
+            (call.args[2], call.args[3]) for call in query_mock.call_args_list
+        ]
+        self.assertEqual(codes, [("CSQ", "SYQ"), ("CWQ", "SYQ")])
+        route = runner._execute_order.call_args.kwargs["route"]
+        self.assertEqual(route.label, "长沙南→邵阳")
+        hit = runner._execute_order.call_args.args[1]
+        self.assertEqual(hit["train_code"], "G2")
+
+    def test_reverse_shaoyangbei_origin_is_dropped_and_origin_stays_shaoyang(self):
+        target = resolve_station_codes(_target("邵阳", "长沙"), STATIONS)
+        rogue = _ticket("G99", "OVQ", "CSQ")       # 邵阳北→长沙：必须丢弃
+        valid = _ticket("G3", "SYQ", "CWQ")        # 白名单允许的邵阳→长沙南
+        runner, query_mock, outcome = self._run_loop(
+            target, [([rogue], ""), ([valid], "")]
+        )
+        self.assertEqual(outcome.kind, OUTCOME_ORDERED)
+        codes = [
+            (call.args[2], call.args[3]) for call in query_mock.call_args_list
+        ]
+        self.assertEqual(codes, [("SYQ", "CSQ"), ("SYQ", "CWQ")])
+        self.assertNotIn("OVQ", [code for pair in codes for code in pair])
+        route = runner._execute_order.call_args.kwargs["route"]
+        self.assertEqual(route.label, "邵阳→长沙南")
+        self.assertEqual(route.from_code, "SYQ")
+
+    def test_order_submit_and_notifications_use_actual_whitelisted_stations(self):
+        target = resolve_station_codes(_target("长沙", "邵阳"), STATIONS)
+        notifier = DummyNotifier()
+        runner = self._runner(target, notifier)
+        route = target.route_options()[1]
+        self.assertEqual(route.label, "长沙南→邵阳")
+        patches = {
+            "query_unfinished_ids": MagicMock(return_value={"OLD"}),
+            "submit_request": MagicMock(return_value={"status": True}),
+            "init_dc": MagicMock(return_value={
+                "token": "TOKEN", "key_check_isChange": "K",
+                "leftTicketStr": "L", "train_location": "H", "ypInfoDetail": "Y",
+            }),
+            "list_passengers": MagicMock(return_value=[{"passenger_name": "张三"}]),
+            "match_passengers": MagicMock(return_value=[{"passenger_name": "张三"}]),
+            "build_passenger_strings": MagicMock(return_value=("ticket", "old")),
+            "check_order": MagicMock(return_value={"isCheckOrderInfo": "Y"}),
+            "queue_count": MagicMock(return_value={"countT": "0"}),
+            "confirm": MagicMock(return_value=True),
+            "wait_order": MagicMock(return_value="E900"),
+        }
+        hit = _ticket("G2", "CWQ", "SYQ")
+        with patch.multiple("engine", **patches):
+            outcome = runner._execute_order(SimpleSession(), hit, "二等座", route=route)
+        self.assertEqual(outcome.kind, OUTCOME_ORDERED)
+        submit_args = patches["submit_request"].call_args.args
+        self.assertEqual(submit_args[3], "长沙南")
+        self.assertEqual(submit_args[4], "邵阳")
+        self.assertIn("长沙南→邵阳", notifier.messages[0][1])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Optional
 
 import yaml
@@ -14,6 +14,7 @@ from domain import (
     SUCCESS_STOP_POLICIES, TRAIN_SORT_CODES, TRAIN_TYPE_CODES, VALID_TICKET_CODES,
 )
 from errors import ConfigError
+from station_rules import StationAliasRules, parse_station_aliases, station_choices
 
 
 @dataclass(frozen=True)
@@ -23,6 +24,7 @@ class AppConfig:
     runtime: RuntimePolicy
     notify: NotifyConfig = NotifyConfig()
     target_accounts: tuple[tuple[str, ...], ...] = ()
+    station_aliases: StationAliasRules = StationAliasRules()
 
     @property
     def has_account_assignments(self) -> bool:
@@ -257,7 +259,7 @@ def load_config(path: str, *, today: Optional[_dt.date] = None) -> AppConfig:
     except yaml.YAMLError as exc:
         raise ConfigError("YAML 解析失败: %s" % exc) from exc
     raw = _mapping(raw or {}, "配置根")
-    _check_unknown(raw, {"accounts", "targets", "runtime"}, "配置根")
+    _check_unknown(raw, {"accounts", "targets", "runtime", "station_aliases"}, "配置根")
 
     accounts_raw = raw.get("accounts") or []
     if not isinstance(accounts_raw, list):
@@ -307,7 +309,13 @@ def load_config(path: str, *, today: Optional[_dt.date] = None) -> AppConfig:
                 owner[name] = i
     targets = tuple(targets_list)
     runtime, notify = parse_runtime(raw.get("runtime"))
-    return AppConfig(tuple(accounts), targets, runtime, notify, tuple(target_accounts))
+    try:
+        station_aliases = parse_station_aliases(raw.get("station_aliases"))
+    except ValueError as exc:
+        raise ConfigError("station_aliases 配置无效: %s" % exc) from exc
+    return AppConfig(
+        tuple(accounts), targets, runtime, notify, tuple(target_accounts), station_aliases,
+    )
 
 
 def read_notify_config(path: str) -> NotifyConfig:
@@ -320,12 +328,36 @@ def read_notify_config(path: str) -> NotifyConfig:
         return NotifyConfig()
 
 
-def resolve_station_codes(target: TripTarget, stations: dict) -> TripTarget:
-    from dataclasses import replace
+def read_station_aliases_config(path: str) -> StationAliasRules:
+    """桌面端读取站点替换白名单；配置缺失或无效时回退内置默认规则。"""
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            raw = yaml.safe_load(fh) or {}
+        if not isinstance(raw, dict):
+            return StationAliasRules.default()
+        return parse_station_aliases(raw.get("station_aliases"))
+    except Exception:
+        return StationAliasRules.default()
+
+
+def resolve_station_codes(
+    target: TripTarget,
+    stations: dict,
+    alias_rules: Optional[StationAliasRules] = None,
+) -> TripTarget:
     from station import code_of
 
+    rules = alias_rules or StationAliasRules.default()
+    from_options = station_choices(
+        target.from_station, "departure", rules, lambda name: code_of(name, stations)
+    )
+    to_options = station_choices(
+        target.to_station, "arrival", rules, lambda name: code_of(name, stations)
+    )
     return replace(
         target,
-        from_code=code_of(target.from_station, stations),
-        to_code=code_of(target.to_station, stations),
+        from_code=from_options[0][1],
+        to_code=to_options[0][1],
+        from_options=from_options,
+        to_options=to_options,
     )

@@ -378,7 +378,8 @@ class PollLoopTest(unittest.TestCase):
         self.journal = OrderJournal(os.path.join(self.tmp.name, "orders.db"))
         self.hit = {
             "train_code": "G1", "start_time": "09:00", "can_buy": "Y",
-            "secret_str": "x", "seats": {"二等座": 3},
+            "secret_str": "x", "from_code": "VNP", "to_code": "AOH",
+            "seats": {"二等座": 3},
         }
 
     def tearDown(self):

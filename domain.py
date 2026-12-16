@@ -80,12 +80,28 @@ def passenger_key(passenger: dict) -> str:
 
 
 @dataclass(frozen=True)
+class RouteOption:
+    """实际可查询/下单的一组到发站；可能来自显式站点替换白名单。"""
+
+    from_station: str
+    to_station: str
+    from_code: str
+    to_code: str
+
+    @property
+    def label(self) -> str:
+        return "%s→%s" % (self.from_station, self.to_station)
+
+
+@dataclass(frozen=True)
 class TripTarget:
     from_station: str
     to_station: str
     from_code: str
     to_code: str
     train_date: str
+    from_options: tuple[tuple[str, str], ...] = ()
+    to_options: tuple[tuple[str, str], ...] = ()
     trains: tuple[str, ...] = ()
     seats: tuple[str, ...] = ("二等座",)
     passengers: tuple[str, ...] = ()
@@ -119,6 +135,39 @@ class TripTarget:
         }
         raw = json.dumps(payload, ensure_ascii=False, sort_keys=True)
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:20]
+
+    def route_options(self) -> tuple[RouteOption, ...]:
+        """按优先级返回实际到发站组合：精确目标优先，其次单端放宽，最后双端放宽。"""
+        froms = self.from_options or ((self.from_station, self.from_code),)
+        tos = self.to_options or ((self.to_station, self.to_code),)
+        candidates = []
+        seen = set()
+        for from_index, (from_name, from_code) in enumerate(froms):
+            for to_index, (to_name, to_code) in enumerate(tos):
+                from_code = str(from_code or "").strip().upper()
+                to_code = str(to_code or "").strip().upper()
+                if from_code == to_code:
+                    continue
+                key = (from_code, to_code)
+                if key in seen:
+                    continue
+                seen.add(key)
+                candidates.append((
+                    from_index + to_index,
+                    from_index,
+                    to_index,
+                    RouteOption(from_name, to_name, from_code, to_code),
+                ))
+        candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+        if candidates:
+            return tuple(item[3] for item in candidates)
+        # 防御性回退：保持旧的手工构造目标（即使代码不完整）可用。
+        return (
+            RouteOption(
+                self.from_station, self.to_station,
+                str(self.from_code or ""), str(self.to_code or ""),
+            ),
+        )
 
     @property
     def scope_key(self) -> str:
