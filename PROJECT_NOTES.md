@@ -116,3 +116,11 @@ python -m PyInstaller --noconfirm --clean --distpath "$root\dist_onedir_new" --w
 - 以后在 `C:\Users\sj070\Documents\deepseek-harness\default-workspace\12306-ticket-assistant` 完成改动并测试后，必须同时把源码、测试和说明同步到 `C:\Users\sj070\WorkBuddy\2026-12-12-23-59-46\ticket12306`（保留 `.git/.gitignore` 差异不做无谓强制覆盖；同步根目录源码/文档、`tests/`、`.github/`）。
 - 同步时不得覆盖或删除 WorkBuddy 目录里的 `config.yaml`、`cache/`（真实账号 Cookie、订单状态、偏好、日志）、`dist/` 及本地私有数据；只清理生成的 `__pycache__`/`.pytest_cache`。
 - 同步后核对两边对应文件 SHA-256 一致，并在 WorkBuddy 目录运行完整离线测试。若 WorkBuddy 中旧版 GUI 进程正在运行，不擅自终止（可能正在下单）；提醒用户关闭旧窗口后重新点快捷方式加载新代码。
+
+## v1.3.1 即时成功反馈与按账号乘车人校验（2026-12-17）
+
+- 背景：实测中账号2已于15:55:26成功下单，但旧版只在 `_remaining == 0` 的所有账号结束后才弹最终成功窗；账号1因缺少联系人反复失败且策略为“不自动停止”，导致直到用户停止后才看到成功提示。另用户在一次登录扫描后确认：勾选三位联系人=同一订单三张票。
+- 最小修复只改 `app.py` 并新增 `tests/test_app_feedback.py`：`_check_login_worker` 额外保存 `account_contacts[name]`（检查失败/失效为空列表）并由 `_on_login_check_done` 写入 `self.account_contacts`；`_contact_problems_for_jobs(jobs)` 对购买/开售/校验逐账号比较 `job.target.passengers` 与联系人并要求 `account_status == "有效"`，`start()` 在任何任务启动或保存偏好前弹窗阻止；监控模式豁免。
+- 即时提示：`_on_job_result` 收到 `OUTCOME_ORDERED` 即调用 `_announce_order_success`，立即更新 `state_var` 并 `messagebox.showinfo`；`_announced_order_runs` 以 `outcome.run_id` 去重，每个订单只弹一次。`_finish_run` 仅更新最终状态；若仍有未提示的旧路径订单才补弹，若有待核对且无未提示成功订单则单独警告。未改成功策略/提交闸门/停止语义。
+- WorkBuddy 同步：复制 `app.py` 与 `tests/test_app_feedback.py`，清理其根/tests `__pycache__`，保留 `config.yaml`、`cache/`。主仓库与 WorkBuddy 全量187个离线测试通过。
+- 发布：版本 `v1.3.1`；便携包由最终源码重打并上传 GitHub Release。后续如果再次修改，继续按上述同步规则并同步版本说明。

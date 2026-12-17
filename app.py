@@ -568,6 +568,7 @@ class App(tk.Tk):
         self.account_targets: dict[str, dict] = dict(self.prefs.get("account_targets") or {})
         self.account_vars: dict[str, tk.BooleanVar] = {}
         self.account_status: dict[str, str] = {}
+        self.account_contacts: dict[str, list[str]] = {}
         self.task_rows: dict[str, dict] = {}
         self.job_by_id: dict[str, RunnerJob] = {}
         self.account_btns: dict[str, ttk.Checkbutton] = {}
@@ -583,6 +584,7 @@ class App(tk.Tk):
         self._shutdown_done = False
         self._competition: TaskCoordinator | None = None
         self._outcomes: list = []
+        self._announced_order_runs: set = set()
         self._remaining = 0
         self._qr_dialog: QrDialog | None = None
         self._account_dialog: AccountManagerDialog | None = None
@@ -1957,6 +1959,9 @@ class App(tk.Tk):
         for name in list(self.account_status):
             if name not in self.account_cookies:
                 self.account_status.pop(name, None)
+        for name in list(self.account_contacts):
+            if name not in self.account_cookies:
+                self.account_contacts.pop(name, None)
 
     def _render_accounts(self):
         for child in self.account_inner.winfo_children():
@@ -2154,6 +2159,7 @@ class App(tk.Tk):
 
     def _check_login_worker(self, accounts):
         statuses: dict[str, str] = {}
+        contacts_by_account: dict[str, list[str]] = {}
         names_union: list[str] = []
         ok = 0
         for name, cookie in accounts:
@@ -2164,8 +2170,10 @@ class App(tk.Tk):
             except Exception as exc:
                 self.log("检查失败：%s" % redact_text(exc), account=name)
                 statuses[name] = "检查失败"
+                contacts_by_account[name] = []
                 continue
             statuses[name] = "有效" if logged else "失效"
+            contacts_by_account[name] = list(names) if logged else []
             if logged:
                 ok += 1
                 for contact_name in names:
@@ -2186,6 +2194,7 @@ class App(tk.Tk):
             self.log("整理重复本地账号失败：%s" % redact_text(exc))
         for duplicate_name, kept_name, backup_dir in archived:
             old_status = statuses.pop(duplicate_name, None)
+            contacts_by_account.pop(duplicate_name, None)
             if old_status == "有效":
                 ok = max(0, ok - 1)
             self.log(
@@ -2194,12 +2203,17 @@ class App(tk.Tk):
             )
         self.events.put((
             "login_check_done",
-            (statuses, names_union, ok, len(statuses), len(archived)),
+            (statuses, names_union, ok, len(statuses), len(archived), contacts_by_account),
         ))
 
     def _on_login_check_done(self, payload):
         statuses, names_union, ok, total = payload[:4]
         archived_count = payload[4] if len(payload) > 4 else 0
+        if len(payload) > 5 and isinstance(payload[5], dict):
+            self.account_contacts = {
+                name: list(names) for name, names in payload[5].items()
+                if name in self.account_cookies
+            }
         self.refresh_accounts()
         self.account_status.update(statuses)
         self._render_accounts()
@@ -2807,6 +2821,27 @@ class App(tk.Tk):
 
     # ---------------- 启动与停止任务 ----------------
 
+    def _contact_problems_for_jobs(self, jobs):
+        """开抢前按账号核对该账号联系人与勾选的乘车人，不可靠时不允许自动下单。"""
+        problems = []
+        for job in jobs:
+            if job.mode == MODE_WATCH:
+                continue
+            name = job.account_name
+            status = self.account_status.get(name, "未检查")
+            contacts = self.account_contacts.get(name)
+            if status != "有效" or contacts is None:
+                problems.append(
+                    "账号「%s」尚未通过登录/联系人检查（当前状态：%s）" % (name, status)
+                )
+                continue
+            missing = [p for p in job.target.passengers if p not in contacts]
+            if missing:
+                problems.append(
+                    "账号「%s」的联系人中没有所选乘车人：%s" % (name, "、".join(missing))
+                )
+        return problems
+
     def start(self, mode: str):
         if self._is_busy():
             self.log("当前有任务、预览或登录检查在进行，请稍候")
@@ -2851,6 +2886,18 @@ class App(tk.Tk):
                 )
                 return
             jobs.append(RunnerJob(name, cookie, target, mode))
+        contact_problems = self._contact_problems_for_jobs(jobs)
+        if contact_problems:
+            detail = "\n".join("• " + item for item in contact_problems)
+            messagebox.showwarning(
+                "乘车人与账号不匹配",
+                detail + "\n\n请先点右上角「检查登录」，只勾选该账号实际有的联系人；"
+                "或取消勾选不匹配的账号后再开始。",
+                parent=self,
+            )
+            self.state_var.set("未开始：请按账号核对登录态、联系人与勾选的乘车人")
+            self.log("未开始抢票：按账号校验乘车人未通过：" + "；".join(contact_problems))
+            return
         self._save_preferences()
         policy_overrides = {}
         if mode == MODE_SALE:
@@ -2864,6 +2911,7 @@ class App(tk.Tk):
             success_policy=success_policy, max_orders=max_orders, **policy_overrides,
         )
         self._outcomes = []
+        self._announced_order_runs = set()
         self._remaining = len(jobs)
         self._stop_requested = False
         self._run_mode = mode
@@ -3024,12 +3072,33 @@ class App(tk.Tk):
                     account=job.account_name,
                 )
 
+    def _announce_order_success(self, job, outcome):
+        key = outcome.run_id if outcome.run_id is not None else id(outcome)
+        if key in self._announced_order_runs:
+            return
+        self._announced_order_runs.add(key)
+        order_ids = ", ".join(outcome.order_ids) or "见 12306 订单页"
+        tail = "；其他账号按当前成功策略处理" if self._remaining > 0 else ""
+        self.state_var.set(
+            "账号「%s」已抢到票：订单号 %s（请在 30 分钟内支付）%s"
+            % (job.account_name, order_ids, tail)
+        )
+        messagebox.showinfo(
+            "抢票成功",
+            "账号「%s」已抢到票，订单号：%s%s\n\n"
+            "请在 30 分钟内到 12306 App/网页完成支付。\n不付款请尽快取消订单。"
+            % (job.account_name, order_ids, tail),
+            parent=self,
+        )
+
     def _on_job_result(self, job, outcome):
         self._outcomes.append((job, outcome))
         self._remaining = max(0, self._remaining - 1)
         if outcome.kind == OUTCOME_AUTH:
             self.account_status[job.account_name] = "失效"
             self._render_accounts()
+        if outcome.kind == OUTCOME_ORDERED:
+            self._announce_order_success(job, outcome)
         if self._remaining == 0:
             self._finish_run()
 
@@ -3089,23 +3158,42 @@ class App(tk.Tk):
             ]
             if uncertain:
                 self.state_var.set(
-                    "已锁定 %d 个订单（30 分钟内支付）；另有 %d 个订单待核对"
+                    "本轮结束：已锁定 %d 个订单（30 分钟内支付）；另有 %d 个订单待核对"
                     % (len(ordered), len(uncertain))
                 )
             else:
-                self.state_var.set("已锁定 %d 个订单（30 分钟内支付）" % len(ordered))
+                self.state_var.set(
+                    "本轮结束：已锁定 %d 个订单（30 分钟内支付）" % len(ordered)
+                )
             extra = ""
             if uncertain:
                 extra = (
                     "\n\n另有账号订单结果待核对：\n%s\n请先到 12306 核对未完成订单；"
                     "确认后可用命令行 main.py --resolve-run ID 解除阻断。" % uncertain_details
                 )
-            messagebox.showinfo(
-                "抢票成功",
-                "%s\n\n请在 30 分钟内到 12306 App/网页完成支付。\n不付款请尽快取消订单。"
-                % "\n".join(lines) + extra,
-                parent=self,
-            )
+            unannounced = [
+                (job, outcome) for job, outcome in ordered
+                if (outcome.run_id if outcome.run_id is not None else id(outcome))
+                not in self._announced_order_runs
+            ]
+            if unannounced:
+                messagebox.showinfo(
+                    "抢票成功",
+                    "%s\n\n请在 30 分钟内到 12306 App/网页完成支付。\n不付款请尽快取消订单。"
+                    % "\n".join(
+                        "账号 %s：%s" % (job.account_name, ", ".join(outcome.order_ids))
+                        for job, outcome in unannounced
+                    ) + extra,
+                    parent=self,
+                )
+            elif uncertain:
+                messagebox.showwarning(
+                    "订单结果待核对",
+                    uncertain_details + "\n\n请先到 12306 核对未完成订单。确认后可用命令行解除阻断：\n"
+                    "main.py --resolve-run ID --outcome no-order\n"
+                    "或 --outcome ordered --order-id 订单号",
+                    parent=self,
+                )
         elif uncertain:
             self.state_var.set("订单结果待核对，已停止自动重试")
             messagebox.showwarning(

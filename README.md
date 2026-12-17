@@ -1,6 +1,6 @@
 # 12306 余票监控与自动下单
 
-当前版本：**v1.3.0**（[更新日志](CHANGELOG.md)）
+当前版本：**v1.3.1**（[更新日志](CHANGELOG.md)）
 
 纯 Python 实现，桌面端使用 tkinter，无浏览器依赖。新版桌面端采用侧栏五页工作台：
 行程与车次、席别与乘车人、任务进度、运行日志、账号与登录。顶部固定账号状态与登录入口，
@@ -30,10 +30,10 @@
 这是 SmartScreen 对未签名、尚未建立发布者信誉的程序的提示，**不等同于已经检测出病毒**。可按以下步骤处理：
 
 1. 确认压缩包来自本仓库的 Releases 页面，不要把来源不明的 EXE 加入信任或排除目录。
-2. 按对应 Release 正文公布的 SHA-256 校验下载的压缩包。以当前 v1.3.0 为例：
+2. 按对应 Release 正文公布的 SHA-256 校验下载的压缩包。以当前 v1.3.1 为例：
 
    ```powershell
-   Get-FileHash .\12306-ticket-assistant-v1.3.0-portable.zip -Algorithm SHA256
+   Get-FileHash .\12306-ticket-assistant-v1.3.1-portable.zip -Algorithm SHA256
    ```
 
    将输出的 `Hash` 与 Release 正文中的值逐位核对（大小写不敏感）。其他版本请替换为实际下载的文件名。
