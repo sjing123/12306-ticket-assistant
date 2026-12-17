@@ -24,7 +24,11 @@ from order import (
     build_passenger_strings, check_order, confirm, init_dc, list_passengers,
     match_passengers, query_unfinished_ids, queue_count, submit_request, wait_order,
 )
-from query import discover_query_path, pick, query, resolve_query_url, ticket_row_key
+from power_guard import keep_system_awake
+from query import (
+    RouteTicketCollector, discover_query_path, pick, query, resolve_query_url,
+    ticket_row_key, waitlist_candidates,
+)
 from session import RailSession
 from server_clock import ServerClock, format_china_time, sale_start_epoch
 from state import (
@@ -32,10 +36,14 @@ from state import (
     PHASE_PREPARING, PHASE_QUEUED, PHASE_RETRYABLE_FAILED, PHASE_SUBMITTED,
     PHASE_TOKEN_READY, PHASE_UNKNOWN, PHASE_VALIDATED, PHASE_WAIT_ORDER,
 )
+from timeline import RunTimeline
 
 from domain import SEAT_CODE
 
 logger = logging.getLogger("ticket12306.engine")
+
+# 开售前多久进入就绪预热；预热在开始待命查票前完成。
+SALE_WARMUP_LEAD_SECONDS = 30.0
 
 
 def route_train_text(target) -> str:
@@ -273,17 +281,31 @@ class AccountRunner:
         self.critical = critical
         self.stop_event = stop_event
         if session_factory is None:
-            session_factory = lambda cookie: RailSession(
-                cookie,
-                background_interval=self.policy.poll_interval * 0.6,
-                transaction_interval=self.policy.transaction_gap,
-            )
+            def session_factory(cookie):
+                background = self.policy.poll_interval * 0.6
+                if job.mode == MODE_SALE:
+                    # 开售冲刺/预热节奏不受用户为普通监控设置的较大轮询周期拖慢；
+                    # 循环本身的 3 秒下限和固定节奏仍然生效。
+                    background = min(
+                        background,
+                        max(2.4, self.policy.sale_interval * 0.6),
+                    )
+                return RailSession(
+                    cookie,
+                    background_interval=background,
+                    transaction_interval=self.policy.transaction_gap,
+                )
         self.session_factory = session_factory
         self.clock = clock or ServerClock()
         self.on_status = on_status
         self._sale_epoch: Optional[float] = None
         self._sale_start_logged = False
         self._sale_end_logged = False
+        self.timeline = RunTimeline(self._log, lambda: self.clock.now())
+        self._query_url: Optional[str] = None
+        self._prefetched_baseline: Optional[frozenset[str]] = None
+        self._passenger_precheck: Optional[dict] = None
+        self._warmup_done = False
         self.account = job.account_name
         self.target = job.target
         self.mode = job.mode
@@ -301,6 +323,17 @@ class AccountRunner:
             logger.debug("状态回调异常", exc_info=True)
 
     def run(self) -> RunOutcome:
+        buying_mode = self.mode in (MODE_BUY, MODE_VALIDATE, MODE_SALE)
+        with keep_system_awake(buying_mode) as awake:
+            self.timeline.mark(
+                "run_start", mode=self.mode, awake_guard=awake,
+            )
+            try:
+                return self._run_impl()
+            finally:
+                self.timeline.mark("run_finish")
+
+    def _run_impl(self) -> RunOutcome:
         if self.mode in (MODE_BUY, MODE_VALIDATE, MODE_SALE) and not self.target.passengers:
             self._log(logging.ERROR, "下单任务未配置乘车人，任务未启动")
             self.gate.remove_pending_recovery(self._recovery_key)
@@ -319,8 +352,11 @@ class AccountRunner:
                 )
         try:
             sess = self.session_factory(self.job.cookie)
+            self.timeline.mark("bootstrap_start")
             sess.bootstrap()
+            self.timeline.mark("bootstrap_done")
             if unresolved is not None:
+                self.timeline.mark("unresolved_order_found", run_id=unresolved.id)
                 self._emit_status("核对订单", "发现待核对记录 #%s" % unresolved.id)
                 return self._recover_unresolved(sess, unresolved)
             if self.mode == MODE_SALE:
@@ -414,14 +450,21 @@ class AccountRunner:
     # ---------------- 轮询 ----------------
 
     def _poll_loop(self, sess) -> RunOutcome:
-        try:
-            query_url = discover_query_path(sess)
-        except AuthExpired as exc:
-            self._log(logging.ERROR, "登录态失效：%s；任务已停止", redact_text(exc))
-            return RunOutcome(OUTCOME_AUTH, message=str(exc))
-        except TicketError as exc:
-            self._log(logging.WARNING, "初始化查询地址失败：%s；将在轮询中重试", redact_text(exc))
-            query_url = None
+        query_url = self._query_url
+        if not query_url:
+            try:
+                query_url = discover_query_path(sess)
+                self._query_url = query_url
+                self.timeline.mark(
+                    "query_path_ready", source="poll",
+                    url_path=query_url.rsplit("/", 1)[-1],
+                )
+            except AuthExpired as exc:
+                self._log(logging.ERROR, "登录态失效：%s；任务已停止", redact_text(exc))
+                return RunOutcome(OUTCOME_AUTH, message=str(exc))
+            except TicketError as exc:
+                self._log(logging.WARNING, "初始化查询地址失败：%s；将在轮询中重试", redact_text(exc))
+                query_url = None
 
         attempt = 0
         failures = 0
@@ -430,6 +473,9 @@ class AccountRunner:
         passenger_count = max(1, len(self.target.passengers)) if self.mode != MODE_WATCH else 1
         last_hit_key = None
         last_hit_notice = 0.0
+        last_waitlist_key = None
+        last_waitlist_notice = 0.0
+        route_dedupe_announced = False
         route_options = self.target.route_options()
         if len(route_options) > 1:
             self._log(
@@ -440,6 +486,9 @@ class AccountRunner:
             )
 
         while not self.stop_event.is_set() and attempt < max_retry:
+            round_started_mono = time.monotonic()
+            first_send_mono = None
+            periodic_delay = False
             attempt += 1
             delay = None
             if self.gate.enabled and self.gate.status in ("won", "unknown"):
@@ -453,40 +502,58 @@ class AccountRunner:
                     (option.from_code.upper(), option.to_code.upper()): option
                     for option in route_options
                 }
-                collected = {}
-                seen_rows = set()
-                ignored_count = 0
-                for route in route_options:
+                # 监控模式不产生订单，可按响应覆盖跳过重复站点请求；
+                # 购买/开售/校验模式保留逐组合查询，确保使用匹配站点的 secretStr。
+                collector = RouteTicketCollector(
+                    route_options, dedupe_queries=(self.mode == MODE_WATCH),
+                )
+                while True:
+                    pending = collector.pending_routes()
+                    if not pending:
+                        break
+                    route = pending[0]
                     if not query_url:
                         query_url = discover_query_path(sess)
+                        self._query_url = query_url
                     tickets, c_url = query(
                         sess, self.target.train_date, route.from_code, route.to_code, query_url
                     )
+                    if first_send_mono is None:
+                        stamp = getattr(sess, "last_send_monotonic", 0.0) or round_started_mono
+                        if not isinstance(stamp, (int, float)) or stamp < round_started_mono:
+                            stamp = round_started_mono
+                        first_send_mono = float(stamp)
+                        self.timeline.mark(
+                            "poll_send", level=logging.DEBUG, attempt=attempt,
+                            route=route.label, send_delay=first_send_mono - round_started_mono,
+                        )
                     if c_url:
                         candidate = resolve_query_url(c_url)
                         if candidate and candidate != query_url:
                             self._log(logging.INFO, "查询端点已更新")
                             query_url = candidate
-                    for ticket in tickets:
-                        actual_codes = (
-                            str(ticket.get("from_code") or "").strip().upper(),
-                            str(ticket.get("to_code") or "").strip().upper(),
-                        )
-                        identity = ticket_row_key(ticket)
-                        first_seen = identity not in seen_rows
-                        seen_rows.add(identity)
-                        if actual_codes not in allowed_routes:
-                            if first_seen:
-                                ignored_count += 1
-                            continue
-                        prefer_this_row = (
-                            route.from_code.upper() == actual_codes[0]
-                            and route.to_code.upper() == actual_codes[1]
-                        )
-                        existing = collected.get(identity)
-                        if existing is None or (prefer_this_row and not existing[1]):
-                            collected[identity] = (ticket, prefer_this_row)
-                allowed_tickets = [ticket for ticket, _preferred in collected.values()]
+                            self._query_url = candidate
+                    collector.add(route, tickets)
+                allowed_tickets = collector.tickets()
+                ignored_count = collector.ignored_count
+                skipped_routes = collector.skipped_routes()
+                self.timeline.mark(
+                    "round_routes", level=logging.DEBUG, attempt=attempt,
+                    queried=len(collector.queried_routes), skipped=len(skipped_routes),
+                    unique_rows=len(collector.seen_rows), duplicate_rows=collector.duplicate_rows,
+                )
+                if skipped_routes and not route_dedupe_announced:
+                    self._log(
+                        logging.INFO,
+                        "多站点去重：前序查询响应已覆盖 %s，本轮跳过 %d 次重复请求",
+                        "、".join(option.label for option in skipped_routes),
+                        len(skipped_routes),
+                    )
+                    self.timeline.mark(
+                        "route_dedupe", queried=[o.label for o in route_options if collector._pair(o) in collector.queried_routes],
+                        skipped=[o.label for o in skipped_routes],
+                    )
+                    route_dedupe_announced = True
                 page_count = len(allowed_tickets)
                 candidate_hit, candidate_seat = pick(
                     allowed_tickets, self.target.trains, self.target.seats,
@@ -513,14 +580,82 @@ class AccountRunner:
                         "白名单允许站点共 %d 趟车" % page_count
                         if len(route_options) > 1 else "本页 %d 趟车" % page_count
                     )
+                    # 开售前返回的还是未开售/历史状态，不据此提示候补；开售后才提示。
+                    waitlist_phase_ok = (
+                        self.mode != MODE_SALE or self._sale_epoch is None
+                        or self.clock.now() >= self._sale_epoch
+                    )
+                    waitlist_matches = waitlist_candidates(
+                        allowed_tickets, self.target.trains, self.target.seats,
+                        passenger_count=passenger_count,
+                        exclude_trains=self.target.exclude_trains,
+                        train_types=self.target.train_types,
+                        depart_from=self.target.depart_from,
+                        depart_to=self.target.depart_to,
+                        arrive_from=self.target.arrive_from,
+                        arrive_to=self.target.arrive_to,
+                        sort_by=self.target.sort_by,
+                    ) if waitlist_phase_ok else []
+                    waitlist_note = ""
+                    if waitlist_matches:
+                        waitlist_note = "，可候补 %d 个组合（需在12306手动提交）" % len(waitlist_matches)
+                        signature = tuple(
+                            (
+                                str(ticket.get("train_code") or ""),
+                                str(ticket.get("start_time") or ""),
+                                seat_name,
+                                str(ticket.get("from_code") or ""),
+                                str(ticket.get("to_code") or ""),
+                            )
+                            for ticket, seat_name in waitlist_matches
+                        )
+                        now_mono = time.monotonic()
+                        if (
+                            signature != last_waitlist_key
+                            or now_mono - last_waitlist_notice >= self.policy.hit_notice_interval
+                        ):
+                            examples = "、".join(
+                                "%s %s %s" % (
+                                    ticket.get("train_code", ""),
+                                    ticket.get("start_time", ""),
+                                    seat_name,
+                                )
+                                for ticket, seat_name in waitlist_matches[:4]
+                            )
+                            self._log(
+                                logging.INFO,
+                                "发现 %d 个官方候补候选（仅提示，不自动提交）：%s",
+                                len(waitlist_matches), examples,
+                            )
+                            self.timeline.mark(
+                                "waitlist_notice", candidates=len(waitlist_matches),
+                            )
+                            self.notifier.send(
+                                "12306 官方候补提示",
+                                "%s %s → %s\n未命中可直接购买的余票，但 12306 返回以下候补候选：\n"
+                                "%s\n\n请打开 12306 官方 App 或网站手动提交候补。"
+                                "本程序不会自动提交候补；候补规则、预付款和兑现时间以 12306 为准。"
+                                "候补排队期间建议停止同行程自动占座，避免重复订单。"
+                                % (
+                                    self.target.train_date,
+                                    self.target.from_station,
+                                    self.target.to_station,
+                                    examples,
+                                ),
+                            )
+                            last_waitlist_key = signature
+                            last_waitlist_notice = now_mono
                     if (
                         self.mode == MODE_SALE and self._sale_epoch is not None
                         and self.clock.now() < self._sale_epoch
                     ):
-                        self._emit_status("开售待命", "开售前查票中，第 %d 次轮询" % max(1, attempt))
+                        self._emit_status(
+                            "开售待命",
+                            "开售前查票中，第 %d 次轮询%s" % (max(1, attempt), waitlist_note),
+                        )
                     else:
                         self._emit_status(
-                            "监控中", "第 %d 次轮询未命中（%s）" % (attempt, scope_text)
+                            "监控中", "第 %d 次轮询未命中（%s）%s" % (attempt, scope_text, waitlist_note)
                         )
                     if attempt == 1 or attempt % 10 == 0:
                         self._log(
@@ -533,7 +668,8 @@ class AccountRunner:
                         and self.clock.now() < self._sale_epoch
                     ):
                         attempt = max(0, attempt - 1)
-                    delay = self._poll_delay()
+                    delay = self._poll_period()
+                    periodic_delay = True
                 else:
                     count = int(hit.get("seats", {}).get(seat, 0) or 0)
                     count_text = "有" if count >= 999 else count
@@ -574,18 +710,21 @@ class AccountRunner:
                         last_hit_key = signature
                         last_hit_notice = now
                     if self.mode == MODE_WATCH:
-                        delay = self._poll_delay()
+                        delay = self._poll_period()
+                        periodic_delay = True
                     else:
                         status = self.gate.status if self.gate.enabled else "disabled"
                         if status in ("won", "unknown"):
                             break
                         if status == "committing" or self.gate.pending_recovery_count() > 0:
                             self._log(logging.INFO, "另一账号正在确认或核对订单，本账号暂不提交")
-                            delay = self._poll_delay()
+                            delay = self._poll_period()
+                            periodic_delay = True
                         else:
                             outcome = self._execute_order(sess, hit, seat, route=matched_route)
                             if outcome.kind == OUTCOME_RETRYABLE:
-                                delay = self._poll_delay()
+                                delay = self._poll_period()
+                                periodic_delay = True
                             elif outcome.kind == OUTCOME_ORDERED:
                                 if self.gate.enabled:
                                     self.stop_event.set()
@@ -608,6 +747,7 @@ class AccountRunner:
             except EndpointUnavailable as exc:
                 failures += 1
                 query_url = None
+                self._query_url = None
                 delay = self._backoff_delay(failures)
                 self._log(logging.WARNING, "查询端点失效，将重新发现：%s", redact_text(exc))
             except RateLimited as exc:
@@ -615,6 +755,7 @@ class AccountRunner:
                 failures += 1
                 if rate_limit_streak >= 3:
                     query_url = None
+                    self._query_url = None
                 retry_after = max(0.0, float(exc.retry_after or 0.0))
                 delay = max(retry_after, self._backoff_delay(failures))
                 self._log(
@@ -625,6 +766,7 @@ class AccountRunner:
                 failures += 1
                 if isinstance(exc, ProtocolChanged):
                     query_url = None
+                    self._query_url = None
                 delay = self._backoff_delay(failures)
                 self._log(logging.WARNING, "查询暂时失败：%s；退避 %.1f 秒", redact_text(exc), delay)
             except BusinessRejected as exc:
@@ -639,8 +781,26 @@ class AccountRunner:
             if attempt >= max_retry:
                 break
             if delay is None:
-                delay = self._poll_delay()
-            if self.stop_event.wait(max(0.1, delay)):
+                delay = self._poll_period()
+                periodic_delay = True
+            if periodic_delay:
+                wait_seconds, elapsed, aligned_boundary = self._schedule_wait(
+                    round_started_mono, first_send_mono, delay,
+                )
+                self.timeline.mark(
+                    "poll_wait", level=logging.DEBUG, attempt=attempt,
+                    period=delay, elapsed=elapsed, wait=wait_seconds,
+                    boundary=aligned_boundary,
+                )
+                wait_seconds = max(0.0, wait_seconds)
+            else:
+                # 限流/网络退避从错误发生时刻起算，不能用固定轮询周期抵消。
+                wait_seconds = max(0.1, delay)
+                self.timeline.mark(
+                    "backoff_wait", level=logging.DEBUG, attempt=attempt,
+                    wait=wait_seconds,
+                )
+            if self.stop_event.wait(wait_seconds):
                 break
 
         if self.gate.enabled and self.gate.status in ("won", "unknown"):
@@ -667,45 +827,94 @@ class AccountRunner:
             self._log(logging.ERROR, "开售模式配置无效：%s", redact_text(exc))
             return RunOutcome(OUTCOME_ERROR, message=str(exc))
         self._sale_epoch = sale_epoch
+        self.timeline.bind_sale_epoch(sale_epoch)
         lead = max(0.0, float(self.policy.sale_lead_seconds))
         window = max(0.0, float(self.policy.sale_window_seconds))
         sale_text = format_china_time(sale_epoch)
+        wake_at = sale_epoch - lead
+        background = float(getattr(sess, "background_interval", 0.0) or 0.0)
+        warmup_lead = max(SALE_WARMUP_LEAD_SECONDS, 5.0 + 4.0 * max(0.0, background))
+        warmup_at = wake_at - warmup_lead
         now = self.clock.now()
         self._emit_status("开售待命", "等待 %s 开售" % sale_text)
-        # 在开售前提前几秒校准服务器时间，避免较早启动后等待数小时产生时钟漂移。
-        sync_gate = sale_epoch - lead - 5.0
-        if now < sync_gate:
+        self.timeline.mark(
+            "sale_schedule", sale_at=sale_text, lead_seconds=lead,
+            window_seconds=window, warmup_seconds=warmup_lead,
+        )
+        if now < warmup_at:
             self._log(
                 logging.INFO,
-                "开售模式待命：%s 开售，将在开售前 %.0f 秒校准时间并进入待命",
-                sale_text, lead,
+                "开售模式待命：%s 开售，将在开售前 %.0f 秒开始就绪预热（开售前 %.0f 秒开始待命查票）",
+                sale_text, lead + warmup_lead, lead,
             )
-            if self._wait_until(sync_gate, "距进入开售待命"):
-                return RunOutcome(OUTCOME_STOPPED, message="开售待命期间已停止")
+            if self._wait_until(warmup_at, "距进入开售预热"):
+                return RunOutcome(OUTCOME_STOPPED, message="开售预热等待期间已停止")
             now = self.clock.now()
+        # 在开售前校准服务器时间，避免较早启动后等待过久产生时钟漂移。
         if not self.clock.synced:
+            self._emit_status("开售预热", "校准服务器时间")
+            self.timeline.mark("clock_sync_start")
             try:
-                offset = self.clock.sync(sess)
+                # 时间很紧时只取一个样本，避免预热本身错过开售边界。
+                budget = wake_at - self.clock.now()
+                if background > 0:
+                    fit = 1 + int(max(0.0, budget - background - 1.0) // max(0.2, background))
+                else:
+                    fit = 3 if budget >= 4.0 else 1
+                sample_count = max(1, min(3, fit))
+                try:
+                    offset = self.clock.sync(sess, samples=sample_count)
+                except TypeError:
+                    # 兼容测试或外部注入的旧时钟实现。
+                    offset = self.clock.sync(sess)
+                roundtrip = float(getattr(self.clock, "roundtrip", 0.0) or 0.0)
+                uncertainty = float(getattr(self.clock, "uncertainty", 0.0) or 0.0)
+                sample_list = tuple(getattr(self.clock, "samples", ()) or ())
                 self._log(
                     logging.INFO,
-                    "服务器时钟已校准：本机偏差 %+.2f 秒，往返 %.2f 秒",
-                    offset, self.clock.roundtrip,
+                    "服务器时钟已校准：本机偏差 %+.2f 秒，往返 %.2f 秒，估算误差 ±%.2f 秒，样本 %d 个",
+                    offset, roundtrip, uncertainty, len(sample_list) or 1,
+                )
+                self.timeline.mark(
+                    "clock_sync_done", offset=float(offset), roundtrip=roundtrip,
+                    uncertainty=uncertainty, samples=len(sample_list) or 1,
                 )
             except Exception as exc:
                 self._log(
                     logging.WARNING,
                     "服务器时钟校准失败，将使用本机时间：%s", redact_text(exc),
                 )
-        wake_at = sale_epoch - lead
+                self.timeline.mark(
+                    "clock_sync_failed", level=logging.WARNING,
+                    error=exc.__class__.__name__,
+                )
+        else:
+            self.timeline.mark("clock_sync_skipped", already_synced=True)
+
+        # 只有仍在有效冲刺窗口内才值得预热；已过窗口则直接进入常规监控。
+        if not self._warmup_done and self.clock.now() < sale_epoch + window:
+            self._warmup_sale(sess)
+
         now = self.clock.now()
         if now < wake_at:
             self._log(
                 logging.INFO,
-                "进入开售待命：距 %s 开售还有 %.1f 秒；将在开售前 %.0f 秒开始查票",
+                "预热完成，进入开售待命：距 %s 开售还有 %.1f 秒，开售前 %.0f 秒开始查票",
                 sale_text, sale_epoch - now, lead,
+            )
+            self.timeline.mark(
+                "ready", query_path=bool(self._query_url),
+                baseline_prefetched=self._prefetched_baseline is not None,
+                passengers=self._passenger_precheck or {},
             )
             if self._wait_until(wake_at, "距开售待命"):
                 return RunOutcome(OUTCOME_STOPPED, message="开售待命期间已停止")
+        else:
+            self.timeline.mark(
+                "ready", query_path=bool(self._query_url),
+                baseline_prefetched=self._prefetched_baseline is not None,
+                passengers=self._passenger_precheck or {}, late_start=True,
+            )
         now = self.clock.now()
         if now >= sale_epoch + window:
             self._log(logging.INFO, "开售时间 %s 已过且冲刺窗口已结束，切换常规监控捡漏", sale_text)
@@ -722,7 +931,119 @@ class AccountRunner:
         else:
             self._log(logging.INFO, "开售待命中：距 %s 开售 %.1f 秒", sale_text, sale_epoch - now)
             self._emit_status("开售待命", "距 %s 开售约 %.0f 秒" % (sale_text, max(0.0, sale_epoch - now)))
+        self.timeline.mark(
+            "standby_enter", ahead=sale_epoch - now,
+            query_path=bool(self._query_url),
+            baseline_prefetched=self._prefetched_baseline is not None,
+        )
         return None
+
+    def _warmup_sale(self, sess) -> None:
+        """开售前预热只做只读检查：查询路径、未完成订单基线、乘车人联系人。
+
+        失败不阻断任务；登录明确失效时向上抛出，让任务立即要求重新登录。
+        """
+        self.timeline.mark("warmup_start")
+        self._emit_status("开售预热", "预热查询接口、订单基线与乘车人")
+        self._log(logging.INFO, "开始就绪预热：只读检查查询接口、未完成订单基线和联系人")
+
+        query_ready = False
+        started = time.monotonic()
+        try:
+            self._query_url = discover_query_path(sess)
+            query_ready = True
+            self._log(logging.INFO, "预热查询接口成功")
+            self.timeline.mark(
+                "query_path_ready", source="warmup",
+                url_path=self._query_url.rsplit("/", 1)[-1],
+                elapsed_ms=(time.monotonic() - started) * 1000.0,
+            )
+        except AuthExpired:
+            raise
+        except TicketError as exc:
+            self._query_url = None
+            self._log(
+                logging.WARNING, "预热查询接口失败（待命时会重试）：%s", redact_text(exc),
+            )
+            self.timeline.mark(
+                "query_path_warning", level=logging.WARNING,
+                error=exc.__class__.__name__,
+            )
+
+        baseline_ready = False
+        started = time.monotonic()
+        try:
+            fetched = query_unfinished_ids(sess)
+            self._prefetched_baseline = frozenset(str(item) for item in fetched)
+            baseline_ready = True
+            self._log(
+                logging.INFO,
+                "预热未完成订单基线成功：%d 条；首次命中直接复用，失败重试时会重新获取",
+                len(self._prefetched_baseline),
+            )
+            self.timeline.mark(
+                "baseline_prefetched", count=len(self._prefetched_baseline),
+                elapsed_ms=(time.monotonic() - started) * 1000.0,
+            )
+        except AuthExpired:
+            raise
+        except TicketError as exc:
+            self._prefetched_baseline = None
+            self._log(
+                logging.WARNING, "预热未完成订单基线失败，命中时将现场获取：%s",
+                redact_text(exc),
+            )
+            self.timeline.mark(
+                "baseline_prefetch_failed", level=logging.WARNING,
+                error=exc.__class__.__name__, elapsed_ms=(time.monotonic() - started) * 1000.0,
+            )
+
+        started = time.monotonic()
+        try:
+            from login_qr import contact_names
+            names = contact_names(sess)
+            requested = [str(item) for item in self.target.passengers]
+            matched = [item for item in requested if item in names]
+            self._passenger_precheck = {
+                "contacts": len(names),
+                "requested": len(requested),
+                "matched": len(matched),
+                "unmatched": len(requested) - len(matched),
+            }
+            if len(matched) == len(requested):
+                self._log(
+                    logging.INFO, "乘车人预检：%d 位均按姓名匹配到联系人（正式下单仍会严格校验）",
+                    len(requested),
+                )
+            else:
+                self._log(
+                    logging.WARNING,
+                    "乘车人预检：%d/%d 位未按姓名直接匹配联系人（可能使用联系人键或同名）；"
+                    "正式下单时仍会按当次联系人数据严格校验",
+                    len(requested) - len(matched), len(requested),
+                )
+            self.timeline.mark(
+                "contacts_prechecked", level=logging.INFO,
+                contacts=len(names), requested=len(requested), matched=len(matched),
+                elapsed_ms=(time.monotonic() - started) * 1000.0,
+            )
+        except AuthExpired:
+            raise
+        except TicketError as exc:
+            self._passenger_precheck = {"error": exc.__class__.__name__}
+            self._log(
+                logging.WARNING, "乘车人联系人预检失败（不影响后续查票，正式下单会再次校验）：%s",
+                redact_text(exc),
+            )
+            self.timeline.mark(
+                "contacts_precheck_failed", level=logging.WARNING,
+                error=exc.__class__.__name__,
+            )
+        self._warmup_done = True
+        self.timeline.mark(
+            "warmup_done", query_path=query_ready, baseline=baseline_ready,
+            passengers=self._passenger_precheck or {},
+        )
 
     def _wait_until(self, target_epoch: float, label: str) -> bool:
         """可被停止事件立即打断的等待；返回 True 表示收到停止请求。"""
@@ -756,7 +1077,8 @@ class AccountRunner:
             return "%d分%02d秒" % (minutes, secs)
         return "%d秒" % secs
 
-    def _poll_delay(self) -> float:
+    def _poll_period(self) -> float:
+        """本轮结束后，下一轮发送时刻相对本轮发送时刻的目标周期。"""
         base = self._normal_delay()
         if self.mode != MODE_SALE or self._sale_epoch is None:
             return base
@@ -764,9 +1086,6 @@ class AccountRunner:
         sale_epoch = self._sale_epoch
         end_epoch = sale_epoch + self.policy.sale_window_seconds
         if now < sale_epoch:
-            # 开售前待命阶段：把最后一次查询精确对齐到开售时刻，不在临界点盲等一个整周期。
-            if now + base > sale_epoch:
-                return max(0.05, sale_epoch - now)
             return base
         if now < end_epoch:
             if not self._sale_start_logged:
@@ -776,6 +1095,10 @@ class AccountRunner:
                     "开售时间到！进入 %.0f 秒冲刺窗口，按 %.1f 秒间隔查票；遇限流仍会自动退避",
                     self.policy.sale_window_seconds, self.policy.sale_interval,
                 )
+                self.timeline.mark(
+                    "sprint_enter", sale_interval=self.policy.sale_interval,
+                    sale_window=self.policy.sale_window_seconds,
+                )
             return max(3.0, self.policy.sale_interval * random.uniform(0.95, 1.05))
         if not self._sale_end_logged:
             self._sale_end_logged = True
@@ -784,6 +1107,35 @@ class AccountRunner:
                 "开售冲刺窗口结束，切换常规监控继续捡漏（间隔 %.1f 秒）",
                 self.policy.poll_interval,
             )
+            self.timeline.mark("sprint_exit", poll_interval=self.policy.poll_interval)
+        return base
+
+    def _schedule_wait(
+        self, round_started_mono: float, first_send_mono: Optional[float], period: float,
+    ) -> tuple[float, float, bool]:
+        """按“发送时刻 + 周期”计算剩余等待；必要时把下一次发送对齐到开售时刻。"""
+        anchor_mono = first_send_mono if first_send_mono is not None else round_started_mono
+        elapsed = max(0.0, float(time.monotonic()) - anchor_mono)
+        wait_seconds = max(0.0, float(period) - elapsed)
+        aligned_boundary = False
+        if self.mode == MODE_SALE and self._sale_epoch is not None:
+            now_wall = self.clock.now()
+            if now_wall < self._sale_epoch:
+                until_sale = max(0.0, self._sale_epoch - now_wall)
+                if wait_seconds >= until_sale:
+                    wait_seconds = until_sale
+                    aligned_boundary = True
+        return wait_seconds, elapsed, aligned_boundary
+
+    def _poll_delay(self) -> float:
+        """兼容旧调用：返回以“当前时刻”为起点的目标等待；主循环使用 _poll_period。"""
+        base = self._poll_period()
+        if self.mode != MODE_SALE or self._sale_epoch is None:
+            return base
+        now = self.clock.now()
+        if now < self._sale_epoch and now + base > self._sale_epoch:
+            # 开售前待命阶段：把最后一次查询精确对齐到开售时刻，不在临界点盲等一个整周期。
+            return max(0.05, self._sale_epoch - now)
         return base
 
     def _backoff_delay(self, failures: int) -> float:
@@ -809,7 +1161,11 @@ class AccountRunner:
         )
         deadline = time.monotonic() + self.policy.order_deadline
         baseline: Optional[set[str]] = None
-        self._emit_status("准备订单", "获取未完成订单基线")
+        self.timeline.mark(
+            "order_start", run_id=run_id, train_code=str(hit.get("train_code") or ""),
+            seat=seat,
+        )
+        self._emit_status("准备订单", "准备订单基线")
         if route_changed:
             self._log(
                 logging.WARNING,
@@ -821,37 +1177,64 @@ class AccountRunner:
 
         # 基线要在任何可能产生订单的请求之前获取；获取失败时记录为“基线未知”，
         # 一旦发生不确定结果就只做人工核对，不自动推断订单存在或不存在。
-        try:
-            baseline = query_unfinished_ids(sess)
+        if self._prefetched_baseline is not None:
+            # 预热阶段取得的基线只供本轮第一次下单使用；消费后任何重试都现场重取。
+            baseline = set(self._prefetched_baseline)
+            self._prefetched_baseline = None
             self.journal.update(
                 run_id, PHASE_PREPARING,
                 baseline_ids=sorted(baseline), set_baseline=True,
             )
-        except AuthExpired as exc:
-            self._finish_retryable(run_id, "获取未完成订单基线时登录失效: %s" % redact_text(exc))
-            self._log(logging.ERROR, "登录态失效：%s；任务已停止", redact_text(exc))
-            return RunOutcome(OUTCOME_AUTH, run_id=run_id, message=str(exc))
-        except TicketError as exc:
-            baseline = None
-            self.journal.update(run_id, PHASE_PREPARING, error="未获取到基线: %s" % redact_text(exc))
-            self._log(logging.WARNING, "未能获取未完成订单基线；若后续结果不明确将要求人工核对")
+            self.timeline.mark(
+                "order_baseline", source="warmup_prefetch",
+                count=len(baseline), elapsed_ms=0.0,
+            )
+        else:
+            baseline_started = time.monotonic()
+            try:
+                baseline = query_unfinished_ids(sess)
+                self.journal.update(
+                    run_id, PHASE_PREPARING,
+                    baseline_ids=sorted(baseline), set_baseline=True,
+                )
+                self.timeline.mark(
+                    "order_baseline", source="live", count=len(baseline),
+                    elapsed_ms=(time.monotonic() - baseline_started) * 1000.0,
+                )
+            except AuthExpired as exc:
+                self._finish_retryable(run_id, "获取未完成订单基线时登录失效: %s" % redact_text(exc))
+                self._log(logging.ERROR, "登录态失效：%s；任务已停止", redact_text(exc))
+                return RunOutcome(OUTCOME_AUTH, run_id=run_id, message=str(exc))
+            except TicketError as exc:
+                baseline = None
+                self.journal.update(run_id, PHASE_PREPARING, error="未获取到基线: %s" % redact_text(exc))
+                self._log(logging.WARNING, "未能获取未完成订单基线；若后续结果不明确将要求人工核对")
+                self.timeline.mark(
+                    "order_baseline", source="live", failed=True, error=exc.__class__.__name__,
+                    elapsed_ms=(time.monotonic() - baseline_started) * 1000.0,
+                )
 
         try:
             self._ensure_deadline(deadline, "提交订单前")
             self._emit_status("准备订单", "提交订单请求")
             self._log(logging.INFO, "submitOrderRequest")
+            stage_started = time.monotonic()
             submit_request(sess, hit, self.target.train_date,
                            effective_route.from_station, effective_route.to_station,
                            waitlist=False)
             self.journal.update(run_id, PHASE_SUBMITTED)
+            self.timeline.mark("order_submit", elapsed_ms=(time.monotonic() - stage_started) * 1000.0)
 
             self._ensure_deadline(deadline, "初始化订单前")
             self._log(logging.INFO, "initDc")
+            stage_started = time.monotonic()
             extra = init_dc(sess)
             self.journal.update(run_id, PHASE_TOKEN_READY)
+            self.timeline.mark("order_init", elapsed_ms=(time.monotonic() - stage_started) * 1000.0)
 
             self._ensure_deadline(deadline, "读取乘车人前")
             self._log(logging.INFO, "getPassengerDTOs / 乘车人全量校验")
+            stage_started = time.monotonic()
             pool = list_passengers(sess, extra["token"])
             chosen = match_passengers(
                 pool, self.target.passengers,
@@ -860,22 +1243,30 @@ class AccountRunner:
             )
             self._log(logging.INFO, "乘车人匹配成功：%d/%d", len(chosen), len(self.target.passengers))
             tstr, ostr = build_passenger_strings(chosen, SEAT_CODE[seat])
+            self.timeline.mark(
+                "order_passengers", elapsed_ms=(time.monotonic() - stage_started) * 1000.0,
+                matched=len(chosen), requested=len(self.target.passengers),
+            )
 
             self._ensure_deadline(deadline, "订单校验前")
             self._log(logging.INFO, "checkOrderInfo")
             self._emit_status("校验订单", "订单信息与排队人数校验")
+            stage_started = time.monotonic()
             checked = check_order(sess, extra["token"], tstr, ostr)
             extra["isCheckOrderInfo"] = (checked or {}).get("isCheckOrderInfo") or "N"
             self.journal.update(run_id, PHASE_CHECKED)
+            self.timeline.mark("order_check", elapsed_ms=(time.monotonic() - stage_started) * 1000.0)
 
             self._ensure_deadline(deadline, "查询排队人数前")
             self._log(logging.INFO, "getQueueCount")
+            stage_started = time.monotonic()
             queue_data = queue_count(sess, extra, hit, SEAT_CODE[seat], self.target.train_date)
             self._log(
                 logging.INFO, "排队信息：%s",
                 redact_text(queue_data.get("countT") or queue_data.get("ticketCount") or "已返回"),
             )
             self.journal.update(run_id, PHASE_QUEUED)
+            self.timeline.mark("order_queue", elapsed_ms=(time.monotonic() - stage_started) * 1000.0)
 
             if self.mode == MODE_VALIDATE:
                 self.journal.update(run_id, PHASE_VALIDATED, error="验证模式，未确认占座")
@@ -903,11 +1294,13 @@ class AccountRunner:
             status = self.gate.status
             self._finish_retryable(run_id, "未取得提交闸门（%s）" % status)
             self._log(logging.INFO, "未取得提交闸门：另一账号正在确认或已有待核对订单")
+            self.timeline.mark("order_gate_blocked", status=str(status))
             kind = OUTCOME_STOPPED if status in ("won", "unknown") else OUTCOME_RETRYABLE
             return RunOutcome(kind, run_id=run_id, message="提交闸门未放行")
 
         critical_held = True
         self.critical.enter()
+        self.timeline.mark("order_gate_acquired")
         self._emit_status("确认占座", "已取得提交闸门，发送确认请求")
         try:
             # 先落库“确认请求已发出”，再真正发送 confirm；进程在任意时刻崩溃
@@ -923,12 +1316,18 @@ class AccountRunner:
                 self._log(logging.ERROR, "确认占座前状态落库失败，未发送请求：%s", redact_text(exc))
                 return RunOutcome(OUTCOME_ERROR, run_id=run_id, message="状态落库失败")
             self._log(logging.INFO, "confirmSingleForQueue")
+            stage_started = time.monotonic()
+            self.timeline.mark("order_confirm_send", run_id=run_id)
             try:
                 confirm(sess, extra["token"], tstr, ostr, extra)
             except BusinessRejected as exc:
                 self._finish_retryable(run_id, "服务端明确未成立: %s" % redact_text(exc))
                 self.gate.release(self.account)
                 self._log(logging.INFO, "确认占座未成立，可继续下一轮：%s", redact_text(exc))
+                self.timeline.mark(
+                    "order_confirm_result", result="business_rejected",
+                    elapsed_ms=(time.monotonic() - stage_started) * 1000.0,
+                )
                 return RunOutcome(OUTCOME_RETRYABLE, run_id=run_id, message=str(exc))
             except Exception as exc:
                 # 请求可能已被服务端处理，也可能未处理；统一进入待核对。
@@ -938,27 +1337,43 @@ class AccountRunner:
                     logging.ERROR, "确认占座结果不明确（%s），停止自动重试并核对未完成订单",
                     redact_text(exc.__class__.__name__),
                 )
+                self.timeline.mark(
+                    "order_confirm_result", result="uncertain",
+                    elapsed_ms=(time.monotonic() - stage_started) * 1000.0,
+                )
                 return self._reconcile_inline(
                     sess, run_id, baseline, str(exc), route=effective_route
                 )
 
+            self.timeline.mark(
+                "order_confirm_ack", elapsed_ms=(time.monotonic() - stage_started) * 1000.0,
+            )
             try:
                 self.journal.update(run_id, PHASE_WAIT_ORDER)
             except Exception as exc:
                 self._log(logging.WARNING, "写入等待分配状态失败：%s", redact_text(exc))
             self._log(logging.INFO, "占座请求已受理，等待分配席位")
             self._emit_status("排队中", "等待系统分配席位")
+            wait_started = time.monotonic()
             try:
                 oid = wait_order(sess, extra["token"], timeout=self.policy.order_wait_timeout)
             except QueueEndedWithoutOrder as exc:
                 self._finish_retryable(run_id, "排队结束且未生成订单: %s" % redact_text(exc))
                 self.gate.release(self.account)
                 self._log(logging.WARNING, "排队结束但未生成订单，可继续下一轮：%s", redact_text(exc))
+                self.timeline.mark(
+                    "order_wait_result", result="no_order",
+                    elapsed_ms=(time.monotonic() - wait_started) * 1000.0,
+                )
                 return RunOutcome(OUTCOME_RETRYABLE, run_id=run_id, message=str(exc))
             except OrderUncertain as exc:
                 self.gate.mark_unknown(self.account)
                 self._mark_unknown(run_id, "等待分配超时: %s" % redact_text(exc))
                 self._log(logging.WARNING, "等待分配超时，查询未完成订单核对结果")
+                self.timeline.mark(
+                    "order_wait_result", result="timeout",
+                    elapsed_ms=(time.monotonic() - wait_started) * 1000.0,
+                )
                 return self._reconcile_inline(
                     sess, run_id, baseline, str(exc), route=effective_route
                 )
@@ -968,6 +1383,10 @@ class AccountRunner:
                 self._log(
                     logging.ERROR, "确认后状态查询异常（%s），转入人工核对流程",
                     redact_text(exc.__class__.__name__),
+                )
+                self.timeline.mark(
+                    "order_wait_result", result="error", error=exc.__class__.__name__,
+                    elapsed_ms=(time.monotonic() - wait_started) * 1000.0,
                 )
                 return self._reconcile_inline(
                     sess, run_id, baseline, str(exc), route=effective_route
@@ -985,6 +1404,10 @@ class AccountRunner:
                 % (ids[0], effective_route.from_station, effective_route.to_station),
             )
             self._notify_order_success(list(ids), reconciled=False, route=effective_route)
+            self.timeline.mark(
+                "order_wait_result", result="ordered",
+                elapsed_ms=(time.monotonic() - wait_started) * 1000.0,
+            )
             return RunOutcome(OUTCOME_ORDERED, order_ids=ids, run_id=run_id)
         finally:
             if critical_held:

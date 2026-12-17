@@ -36,7 +36,8 @@ from login_qr import (
 from logging_utils import account_prefix, configure_logging, redact_text
 from notify import AsyncNotifier
 from query import (
-    candidate_report, discover_query_path, query, ticket_row_key, train_type_key,
+    RouteTicketCollector, candidate_and_waitlist_report, discover_query_path, query,
+    train_type_key,
 )
 from session import RailSession
 from settings import read_notify_config, read_station_aliases_config
@@ -2521,38 +2522,18 @@ class App(tk.Tk):
             sess.bootstrap()
             query_url = discover_query_path(sess)
             route_options = target.route_options()
-            allowed_routes = {
-                (option.from_code.upper(), option.to_code.upper()): option
-                for option in route_options
-            }
-            collected = {}
-            seen_rows = set()
-            station_ignored = 0
-            for route in route_options:
+            collector = RouteTicketCollector(route_options)
+            while True:
+                pending = collector.pending_routes()
+                if not pending:
+                    break
+                route = pending[0]
                 tickets, _ = query(
                     sess, target.train_date, route.from_code, route.to_code, query_url
                 )
-                for ticket in tickets:
-                    actual_codes = (
-                        str(ticket.get("from_code") or "").strip().upper(),
-                        str(ticket.get("to_code") or "").strip().upper(),
-                    )
-                    identity = ticket_row_key(ticket)
-                    first_seen = identity not in seen_rows
-                    seen_rows.add(identity)
-                    if actual_codes not in allowed_routes:
-                        if first_seen:
-                            station_ignored += 1
-                        continue
-                    prefer_this_row = (
-                        route.from_code.upper() == actual_codes[0]
-                        and route.to_code.upper() == actual_codes[1]
-                    )
-                    existing = collected.get(identity)
-                    if existing is None or (prefer_this_row and not existing[1]):
-                        collected[identity] = (ticket, prefer_this_row)
-            allowed_tickets = [ticket for ticket, _preferred in collected.values()]
-            found, report = candidate_report(
+                collector.add(route, tickets)
+            allowed_tickets = collector.tickets()
+            found, waitlist_found, report = candidate_and_waitlist_report(
                 allowed_tickets, target.trains, target.seats,
                 passenger_count=max(1, len(target.passengers)),
                 exclude_trains=target.exclude_trains,
@@ -2561,32 +2542,42 @@ class App(tk.Tk):
                 arrive_from=target.arrive_from, arrive_to=target.arrive_to,
                 sort_by=target.sort_by,
             )
-            report["station_ignored"] = station_ignored
-            report["unique_rows"] = len(seen_rows)
+            report["station_ignored"] = collector.ignored_count
+            report["unique_rows"] = len(collector.seen_rows)
             report["route_labels"] = [option.label for option in route_options]
+            report["route_requests"] = len(collector.queried_routes)
+            report["route_skips"] = len(collector.skipped_routes())
+            report["duplicate_rows"] = collector.duplicate_rows
             report["time_mode"] = time_mode
-            candidates = []
-            for ticket, seat in found:
-                actual_codes = (
-                    str(ticket.get("from_code") or "").strip().upper(),
-                    str(ticket.get("to_code") or "").strip().upper(),
-                )
-                actual_route = allowed_routes[actual_codes]
-                item = dict(ticket)
-                item["_route_label"] = actual_route.label
-                item["_route_changed"] = (
-                    actual_route.from_code != target.from_code
-                    or actual_route.to_code != target.to_code
-                )
-                candidates.append((item, seat))
-            self.events.put(("preview_done", (candidates, None, target, report)))
+            allowed_routes = collector.allowed_routes
+
+            def decorate(matches):
+                decorated = []
+                for ticket, seat in matches:
+                    actual_codes = (
+                        str(ticket.get("from_code") or "").strip().upper(),
+                        str(ticket.get("to_code") or "").strip().upper(),
+                    )
+                    actual_route = allowed_routes[actual_codes]
+                    item = dict(ticket)
+                    item["_route_label"] = actual_route.label
+                    item["_route_changed"] = (
+                        actual_route.from_code != target.from_code
+                        or actual_route.to_code != target.to_code
+                    )
+                    decorated.append((item, seat))
+                return decorated
+
+            candidates = decorate(found)
+            waitlist_items = decorate(waitlist_found)
+            self.events.put(("preview_done", (candidates, None, target, report, waitlist_items)))
         except AuthExpired as exc:
             self.events.put((
-                "preview_done", (None, "登录态失效：" + redact_text(exc), target, None),
+                "preview_done", (None, "登录态失效：" + redact_text(exc), target, None, []),
             ))
         except Exception as exc:
             self.events.put((
-                "preview_done", (None, "查询失败：" + redact_text(exc), target, None),
+                "preview_done", (None, "查询失败：" + redact_text(exc), target, None, []),
             ))
         finally:
             if sess is not None:
@@ -2687,6 +2678,36 @@ class App(tk.Tk):
             lines.append("")
             lines.append("主要是被以下条件筛掉：")
             lines.extend("• " + reason for reason in reasons[:7])
+        waitlist_info = report.get("waitlist") or {}
+        waitlist_count = int(waitlist_info.get("candidates", 0) or 0)
+        lines.append("")
+        if waitlist_count > 0:
+            examples = report.get("waitlist_examples") or []
+            example_text = "、".join(
+                "%s %s %s" % (
+                    item.get("train_code", ""), item.get("start_time", ""), item.get("seat", ""),
+                )
+                for item in examples[:5]
+            )
+            lines.append("官方候补提示（仅供引导，本程序不会自动提交候补）：")
+            lines.append(
+                "• 本次识别到 %d 个可候补的“车次+席别”组合%s。" % (
+                    waitlist_count, ("，例如 " + example_text) if example_text else "",
+                )
+            )
+            lines.append(
+                "• 请打开 12306 官方 App 或网站，手动选择并提交候补；可候补组合、预付款、"
+                "截止兑现时间等均以 12306 页面为准。"
+            )
+            lines.append(
+                "• 候补排队期间建议停止同行程的自动占座，避免候补兑现与普通购票产生重复订单。"
+            )
+        else:
+            lines.append(
+                "官方候补提示：本次接口返回中没有识别到符合当前筛选条件的候补组合；"
+                "如果 12306 官方页面显示可候补，请直接在官方 App 或网站手动办理。"
+                "本程序只做识别与提醒，不会自动提交候补。"
+            )
         if report.get("time_mode") == "exact":
             lines.append("")
             lines.append(
@@ -2717,7 +2738,8 @@ class App(tk.Tk):
         return "\n".join(lines)
 
     def _on_preview_done(self, payload):
-        candidates, error, target, report = payload
+        candidates, error, target, report, waitlist_items = payload
+        waitlist_items = list(waitlist_items or [])
         self._previewing = False
         self._update_controls()
         if self._close_when_done:
@@ -2729,7 +2751,13 @@ class App(tk.Tk):
             messagebox.showerror("查询失败", error, parent=self)
             return
         if not candidates:
-            self.state_var.set("当前筛选条件下没有匹配车次，请查看筛选诊断")
+            if waitlist_items:
+                self.state_var.set(
+                    "当前无可直接购买车票；发现 %d 个官方候补候选，请在 12306 手动提交"
+                    % len(waitlist_items)
+                )
+            else:
+                self.state_var.set("当前筛选条件下没有匹配车次，请查看筛选诊断")
             detail = self._preview_empty_detail(target, report)
             self.log("可选票查询没有匹配车次：" + detail.replace("\n", " | "))
             messagebox.showinfo(
@@ -2738,10 +2766,13 @@ class App(tk.Tk):
                 parent=self,
             )
             return
-        self.state_var.set("找到 %d 个可购组合，请选择你需要的票" % len(candidates))
+        state_text = "找到 %d 个可购组合，请选择你需要的票" % len(candidates)
+        if waitlist_items:
+            state_text += "；另有 %d 个候补候选（需在 12306 手动提交）" % len(waitlist_items)
+        self.state_var.set(state_text)
         if self._preview_dialog is not None:
             self._preview_dialog.destroy()
-        self._preview_dialog = PreviewDialog(self, candidates, target)
+        self._preview_dialog = PreviewDialog(self, candidates, target, waitlist_items=waitlist_items)
 
     def apply_candidate(self, ticket: dict, seat: str):
         code = str(ticket.get("train_code") or "").upper()
@@ -3446,10 +3477,11 @@ class SaleModeDialog(tk.Toplevel):
 class PreviewDialog(tk.Toplevel):
     """实时可选票列表：点选具体车次+席别并应用到抢票偏好。"""
 
-    def __init__(self, app: App, candidates, target: TripTarget):
+    def __init__(self, app: App, candidates, target: TripTarget, waitlist_items=None):
         super().__init__(app)
         self.app = app
         self.candidates = list(candidates)
+        self.waitlist_items = list(waitlist_items or [])
         self.target = target
         self.title("可选票预览 · 选择你需要的票")
         self.geometry("920x620")
@@ -3470,7 +3502,11 @@ class PreviewDialog(tk.Toplevel):
             bg=NAVY, fg="#D6E4F7", font=("Microsoft YaHei UI", 10),
         ).pack(side="left", padx=(14, 0), pady=(21, 12))
         tk.Label(
-            header, text="找到 %d 个可购组合" % len(self.candidates),
+            header,
+            text="找到 %d 个可购组合%s" % (
+                len(self.candidates),
+                (" · %d 个候补候选" % len(self.waitlist_items)) if self.waitlist_items else "",
+            ),
             bg=PRIMARY, fg="white", font=("Microsoft YaHei UI", 9, "bold"),
             padx=10, pady=4,
         ).pack(side="right", padx=22)
@@ -3498,6 +3534,31 @@ class PreviewDialog(tk.Toplevel):
             bg=PRIMARY_SOFT, fg=TEXT_SECONDARY, font=("Microsoft YaHei UI", 9),
             padx=12, pady=8, anchor="w",
         ).pack(fill="x")
+        if self.waitlist_items:
+            wl_frame = tk.Frame(card.body, bg=AMBER_SOFT)
+            wl_frame.pack(fill="x", pady=(0, 10))
+            examples = "、".join(
+                "%s %s" % (ticket.get("train_code", ""), seat)
+                for ticket, seat in self.waitlist_items[:6]
+            )
+            tk.Label(
+                wl_frame,
+                text=(
+                    "另有 %d 个官方候补候选：%s%s。本程序不会自动提交候补，"
+                    "请打开 12306 官方 App 或网站手动提交；候补期间建议停止同行程自动占座，避免重复订单。"
+                    % (
+                        len(self.waitlist_items), examples,
+                        " 等" if len(self.waitlist_items) > 6 else "",
+                    )
+                ),
+                bg=AMBER_SOFT, fg=TEXT_SECONDARY, font=("Microsoft YaHei UI", 9),
+                padx=12, pady=8, anchor="w", justify="left", wraplength=600,
+            ).pack(side="left", fill="x", expand=True)
+            ttk.Button(
+                wl_frame, text="打开 12306 官网",
+                command=lambda: webbrowser.open("https://www.12306.cn/"),
+                style="Ghost.TButton",
+            ).pack(side="right", padx=8, pady=6)
 
         holder = tk.Frame(card.body, bg=SURFACE)
         holder.pack(fill="both", expand=True)

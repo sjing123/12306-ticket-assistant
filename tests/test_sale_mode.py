@@ -5,6 +5,7 @@ import threading
 import unittest
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 from domain import (
     MODE_SALE, OUTCOME_STOPPED, RunnerJob, RuntimePolicy, TripTarget,
@@ -47,8 +48,12 @@ class FakeClock:
     def now(self):
         return self.current
 
-    def sync(self, sess):
+    def sync(self, sess, samples=1):
         self.synced = True
+        self.sync_samples = samples
+        self.roundtrip = 0.02
+        self.uncertainty = 0.51
+        self.samples = tuple({} for _ in range(max(1, int(samples))))
         return 0.0
 
     def advance(self, seconds):
@@ -110,7 +115,10 @@ class SaleTimeTest(unittest.TestCase):
         offset = clock.sync(sess)
         self.assertTrue(clock.synced)
         self.assertAlmostEqual(clock.roundtrip, 1.0)
-        self.assertAlmostEqual(offset, date_epoch - 100.5)
+        # HTTP Date 只有整秒精度：以 [Date, Date+1) 的中点估计服务器时刻。
+        self.assertAlmostEqual(offset, date_epoch + 0.5 - 100.5)
+        self.assertAlmostEqual(clock.uncertainty, 0.5 + 0.5)
+        self.assertEqual(len(clock.samples), 1)
 
 
 class SaleTimingEngineTest(unittest.TestCase):
@@ -143,16 +151,36 @@ class SaleTimingEngineTest(unittest.TestCase):
     def test_prepare_sale_waits_until_lead_then_syncs(self):
         clock = FakeClock(self.sale_epoch - 1000.0)
         runner = self._runner(clock)
-        self.assertIsNone(runner._prepare_sale(SimpleSession()))
+        discover = MagicMock(return_value="https://example.invalid/leftTicket/queryTest")
+        baseline = MagicMock(return_value={"OLD"})
+        contacts = MagicMock(return_value=["张三"])
+        with patch.multiple(
+            "engine", discover_query_path=discover, query_unfinished_ids=baseline,
+        ), patch("login_qr.contact_names", contacts):
+            self.assertIsNone(runner._prepare_sale(SimpleSession()))
         self.assertTrue(clock.synced)
+        self.assertEqual(clock.sync_samples, 3)
         self.assertAlmostEqual(clock.now(), self.sale_epoch - 20.0, places=5)
         self.assertEqual(runner._sale_epoch, self.sale_epoch)
+        self.assertEqual(runner._query_url, "https://example.invalid/leftTicket/queryTest")
+        self.assertEqual(runner._prefetched_baseline, frozenset({"OLD"}))
+        self.assertTrue(runner._warmup_done)
+        self.assertEqual(contacts.call_count, 1)
+        self.assertEqual(
+            runner._passenger_precheck,
+            {"contacts": 1, "requested": 1, "matched": 1, "unmatched": 0},
+        )
 
     def test_stop_during_sale_wait_returns_stopped(self):
         clock = FakeClock(self.sale_epoch - 1000.0)
         runner = self._runner(clock)
         runner.stop_event = FakeStopEvent(clock, stop_on_wait=True)
-        outcome = runner._prepare_sale(SimpleSession())
+        with patch.multiple(
+            "engine",
+            discover_query_path=MagicMock(return_value="https://example.invalid/query"),
+            query_unfinished_ids=MagicMock(return_value=set()),
+        ), patch("login_qr.contact_names", MagicMock(return_value=[])):
+            outcome = runner._prepare_sale(SimpleSession())
         self.assertEqual(outcome.kind, OUTCOME_STOPPED)
 
     def test_sale_delay_aligns_boundary_then_uses_minimum_three_seconds(self):

@@ -110,7 +110,7 @@ def parse_runtime(raw) -> tuple[RuntimePolicy, NotifyConfig]:
     _check_unknown(raw, allowed, "runtime")
     interval = _number(raw.get("poll_interval", 4.0), "runtime.poll_interval", minimum=3.0, maximum=3600.0)
     jitter = _number(raw.get("jitter", 0.8), "runtime.jitter", minimum=0.0, maximum=1.0)
-    gap = _number(raw.get("transaction_gap", 0.5), "runtime.transaction_gap", minimum=0.1, maximum=3.0)
+    gap = _number(raw.get("transaction_gap", 0.3), "runtime.transaction_gap", minimum=0.1, maximum=3.0)
     deadline = _number(raw.get("order_deadline", 45.0), "runtime.order_deadline", minimum=10.0, maximum=60.0)
     wait = _number(raw.get("order_wait_timeout", 120.0), "runtime.order_wait_timeout", minimum=10.0, maximum=600.0)
     max_backoff = _number(raw.get("max_backoff", 120.0), "runtime.max_backoff", minimum=interval, maximum=3600.0)

@@ -207,7 +207,7 @@ class NotifyConfig:
 class RuntimePolicy:
     poll_interval: float = 4.0
     jitter: float = 0.8
-    transaction_gap: float = 0.5
+    transaction_gap: float = 0.3
     order_deadline: float = 45.0
     order_wait_timeout: float = 120.0
     max_backoff: float = 120.0

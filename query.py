@@ -7,6 +7,7 @@ import re
 import urllib.parse
 from urllib.parse import urljoin
 
+from domain import SEAT_CODE
 from errors import AuthExpired, ProtocolChanged, RateLimited
 from session import RailSession, looks_like_login, read_json, read_html
 
@@ -46,7 +47,12 @@ IDX = {
     "from_no": 16,
     "to_no": 17,
     "seat_types": 35,
+    "exchange_train_flag": 36,
+    "houbu_train_flag": 37,
+    "houbu_seat_limit": 38,
 }
+
+WAITLIST_EMPTY_SEAT_STATES = frozenset(("", "无", "--", "0", "*"))
 
 
 class RowFormatError(ValueError):
@@ -102,6 +108,7 @@ def parse_row(row: str) -> dict:
         raise RowFormatError("缺少车次或车次编号")
     item = {
         "secret_str": urllib.parse.unquote(get("secret_str")),
+        "button_text": get("button_text"),
         "train_no": get("train_no"),
         "train_code": get("train_code"),
         "from_code": get("from_code"),
@@ -114,11 +121,45 @@ def parse_row(row: str) -> dict:
         "from_no": get("from_no"),
         "to_no": get("to_no"),
         "seat_types": get("seat_types"),
+        "exchange_train_flag": get("exchange_train_flag"),
+        "houbu_train_flag": get("houbu_train_flag"),
+        "houbu_seat_limit": get("houbu_seat_limit"),
         "seats": {},
+        "seat_status": {},
     }
     for name, index in SEAT_FIELDS.items():
-        item["seats"][name] = _to_int(fields[index]) if index < len(fields) else 0
+        raw = fields[index] if index < len(fields) else ""
+        item["seat_status"][name] = raw
+        item["seats"][name] = _to_int(raw)
     return item
+
+
+def seat_waitlist_available(ticket: dict, seat: str) -> bool:
+    """判断某车次席别是否可由 12306 候补，仅做识别，不提交任何候补请求。
+
+    兼容两种线上返回：席别原值直接为“候补”，或 `houbu_train_flag=1` 且该席别
+    当前无票、仍属于车次席别类型且不在 `houbu_seat_limit`（候补已满席别）中。
+    """
+    button = str(ticket.get("button_text") or "")
+    if any(marker in button for marker in ("停运", "暂停", "维护")):
+        return False
+    raw_status = str((ticket.get("seat_status") or {}).get(seat, "")).strip()
+    if raw_status == "候补":
+        return True
+    if raw_status not in WAITLIST_EMPTY_SEAT_STATES:
+        return False
+    if str(ticket.get("houbu_train_flag") or "").strip() != "1":
+        return False
+    code = str(SEAT_CODE.get(seat) or "").strip()
+    if not code:
+        return False
+    seat_types = str(ticket.get("seat_types") or "")
+    if not seat_types or code not in seat_types:
+        return False
+    limit = str(ticket.get("houbu_seat_limit") or "")
+    if code in limit:
+        return False
+    return True
 
 
 def query(sess: RailSession, train_date: str, from_code: str, to_code: str,
@@ -155,6 +196,82 @@ def query(sess: RailSession, train_date: str, from_code: str, to_code: str,
     if raw_rows and not tickets and bad_rows:
         raise ProtocolChanged("余票结果全部解析失败，共 %d 行" % bad_rows)
     return tickets, str(data.get("c_url") or "")
+
+
+class RouteTicketCollector:
+    """一轮多站点查询的合并、去重与请求去重器。
+
+    12306 会按城市组合一次返回多个实际到发站行。只读模式（``dedupe_queries=True``，
+    用于监控和预览）下，如果高优先级站点组合的响应已经包含某个白名单组合的实际行，
+    本轮就不再重复请求同一城市对；购买/校验/开售模式关闭请求级去重，逐组合查询以
+    取得匹配该实际到发站组合的 ``secretStr``。黑名单外实际站点行始终丢弃。
+    """
+
+    def __init__(self, route_options, *, dedupe_queries: bool = True):
+        self.route_options = tuple(route_options)
+        self.dedupe_queries = bool(dedupe_queries)
+        self.allowed_routes = {
+            (option.from_code.upper(), option.to_code.upper()): option
+            for option in self.route_options
+        }
+        self.collected: dict[tuple, tuple[dict, bool]] = {}
+        self.seen_rows: set[tuple] = set()
+        self.covered_routes: set[tuple[str, str]] = set()
+        self.queried_routes: list[tuple[str, str]] = []
+        self.ignored_count = 0
+        self.duplicate_rows = 0
+
+    @staticmethod
+    def _pair(option_or_ticket) -> tuple[str, str]:
+        if hasattr(option_or_ticket, "from_code"):
+            left, right = option_or_ticket.from_code, option_or_ticket.to_code
+        else:
+            left, right = option_or_ticket.get("from_code"), option_or_ticket.get("to_code")
+        return str(left or "").strip().upper(), str(right or "").strip().upper()
+
+    def pending_routes(self):
+        """按优先级返回本轮尚未查询、也未被前序响应覆盖的组合。"""
+        return [
+            option for option in self.route_options
+            if not (self.dedupe_queries and self._pair(option) in self.covered_routes)
+            and self._pair(option) not in self.queried_routes
+        ]
+
+    def add(self, queried_route, tickets):
+        queried_pair = self._pair(queried_route)
+        self.queried_routes.append(queried_pair)
+        for ticket in tickets:
+            actual_pair = self._pair(ticket)
+            identity = ticket_row_key(ticket)
+            first_seen = identity not in self.seen_rows
+            if not first_seen:
+                self.duplicate_rows += 1
+            self.seen_rows.add(identity)
+            if actual_pair not in self.allowed_routes:
+                if first_seen:
+                    self.ignored_count += 1
+                continue
+            # 查询级覆盖只用于不产生订单的只读模式：购买/校验模式下，备用站点的
+            # secretStr 必须来自匹配该实际到发站组合的查询副本，不能省略该请求。
+            if self.dedupe_queries:
+                self.covered_routes.add(actual_pair)
+            prefer_this_row = queried_pair == actual_pair
+            existing = self.collected.get(identity)
+            if existing is None or (prefer_this_row and not existing[1]):
+                self.collected[identity] = (ticket, prefer_this_row)
+
+    def skipped_routes(self):
+        """被前序响应覆盖而无需重复请求的组合（不含已查询的自身）。"""
+        if not self.dedupe_queries:
+            return []
+        return [
+            option for option in self.route_options
+            if self._pair(option) in self.covered_routes
+            and self._pair(option) not in self.queried_routes
+        ]
+
+    def tickets(self) -> list[dict]:
+        return [ticket for ticket, _preferred in self.collected.values()]
 
 
 def ticket_matches_route(ticket: dict, from_code: str, to_code: str) -> bool:
@@ -244,10 +361,34 @@ def candidate_report(
     arrive_to: str = "23:59",
     sort_by: str = "departure_asc",
 ):
-    """按用户偏好筛选，并返回每个过滤环节淘汰的数量与少量样例。
+    """按用户偏好筛选直接可购票，并附带只读的官方候补识别结果。"""
+    results, _waitlist, report = candidate_and_waitlist_report(
+        tickets, trains, seats, passenger_count,
+        exclude_trains=exclude_trains, train_types=train_types,
+        depart_from=depart_from, depart_to=depart_to,
+        arrive_from=arrive_from, arrive_to=arrive_to, sort_by=sort_by,
+    )
+    return results, report
 
-    返回 (results, report)。results 与旧 list_candidates 完全一致；
-    report 用于界面在“没有票”时说明是哪一层条件把车次过滤掉了。
+
+def candidate_and_waitlist_report(
+    tickets: list[dict],
+    trains=None,
+    seats=None,
+    passenger_count: int = 1,
+    *,
+    exclude_trains=None,
+    train_types=None,
+    depart_from: str = "00:00",
+    depart_to: str = "23:59",
+    arrive_from: str = "00:00",
+    arrive_to: str = "23:59",
+    sort_by: str = "departure_asc",
+):
+    """返回 (可直接购买组合, 官方候补候选, 过滤报告)。
+
+    候补候选只做识别和引导，不会进入自动下单；它沿用同一套车次/类型/时间窗
+    过滤，但要求该席别当前没有足够余票且 12306 返回明确支持候补。
     """
     whitelist = [str(code).upper() for code in (trains or [])]
     excluded = {str(code).upper() for code in (exclude_trains or [])}
@@ -288,6 +429,7 @@ def candidate_report(
         ordered = sorted(tickets, key=lambda ticket: _ticket_sort_key(ticket, sort_by))
 
     results: list[tuple[dict, str]] = []
+    waitlist_results: list[tuple[dict, str]] = []
     for ticket in ordered:
         code = str(ticket.get("train_code", "")).upper()
         if code in excluded:
@@ -297,12 +439,6 @@ def candidate_report(
         if allowed_types is not None and type_key not in allowed_types:
             removed["train_type"] += 1
             add_example("train_type", {"train_code": code, "train_type": type_key})
-            continue
-        if str(ticket.get("can_buy", "")).lower() != "y":
-            removed["not_bookable"] += 1
-            continue
-        if not ticket.get("secret_str"):
-            removed["missing_secret"] += 1
             continue
         if (depart_from, depart_to) != ("00:00", "23:59"):
             if not _within_window(ticket.get("start_time", ""), depart_from, depart_to):
@@ -319,11 +455,29 @@ def candidate_report(
                 })
                 continue
         seat_counts = ticket.get("seats") or {}
+        raw_statuses = ticket.get("seat_status") or {}
         matched_seats = []
+        waitlist_seats = []
         for seat in seat_order:
-            if int(seat_counts.get(seat, 0) or 0) >= required:
+            direct_count = int(seat_counts.get(seat, 0) or 0)
+            raw_status = str(raw_statuses.get(seat, "")).strip()
+            if direct_count >= required:
                 matched_seats.append(seat)
-        if not matched_seats:
+                continue
+            # 只有明确无票/候补才提示候补；有余票但不够全部乘车人时情形不确定。
+            if raw_status not in (WAITLIST_EMPTY_SEAT_STATES | {"候补"}):
+                continue
+            if seat_waitlist_available(ticket, seat):
+                waitlist_seats.append(seat)
+        for seat in waitlist_seats:
+            waitlist_results.append((ticket, seat))
+        bookable = str(ticket.get("can_buy", "")).lower() == "y"
+        has_secret = bool(ticket.get("secret_str"))
+        if not bookable:
+            removed["not_bookable"] += 1
+        elif not has_secret:
+            removed["missing_secret"] += 1
+        elif not matched_seats:
             removed["seat_or_inventory"] += 1
             add_example("seat_or_inventory", {
                 "train_code": code,
@@ -332,9 +486,9 @@ def candidate_report(
                     for seat in seat_order
                 },
             })
-            continue
-        for seat in matched_seats:
-            results.append((ticket, seat))
+        else:
+            for seat in matched_seats:
+                results.append((ticket, seat))
     report = {
         "total": len(tickets),
         "candidate_rows": len(results),
@@ -347,8 +501,36 @@ def candidate_report(
             "depart_from": depart_from, "depart_to": depart_to,
             "arrive_from": arrive_from, "arrive_to": arrive_to,
         },
+        "waitlist": {
+            "candidates": len(waitlist_results),
+            "trains": len({str(ticket.get("train_code", "")).upper() for ticket, _ in waitlist_results}),
+        },
+        "waitlist_examples": [
+            {
+                "train_code": ticket.get("train_code", ""),
+                "start_time": ticket.get("start_time", ""),
+                "seat": seat,
+                "from_code": ticket.get("from_code", ""),
+                "to_code": ticket.get("to_code", ""),
+            }
+            for ticket, seat in waitlist_results[:5]
+        ],
     }
-    return results, report
+    return results, waitlist_results, report
+
+
+def waitlist_candidates(
+    tickets: list[dict],
+    trains=None,
+    seats=None,
+    passenger_count: int = 1,
+    **preferences,
+):
+    """只返回官方候补候选 (ticket, seat) 列表，供只读引导与诊断使用。"""
+    _results, waitlist, _report = candidate_and_waitlist_report(
+        tickets, trains, seats, passenger_count, **preferences,
+    )
+    return waitlist
 
 
 def list_candidates(

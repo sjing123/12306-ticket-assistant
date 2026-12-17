@@ -156,6 +156,7 @@ class RailSession:
         self.background_interval = max(0.2, float(background))
         self.transaction_interval = max(0.1, float(transaction_interval))
         self._last_call = 0.0
+        self.last_send_monotonic = 0.0
         self._pace_lock = threading.Lock()
         if cookie_str:
             self.set_cookies(cookie_str)
@@ -203,6 +204,7 @@ class RailSession:
             if wait > 0:
                 time.sleep(wait)
             self._last_call = time.monotonic()
+            self.last_send_monotonic = self._last_call
 
     def _request(self, method: str, url: str, *, priority: str, **kwargs):
         self.throttle(priority)

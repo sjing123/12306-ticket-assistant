@@ -70,7 +70,7 @@ runtime:
   jitter: 0.8           # 随机抖动比例，0.8 = ±40%
   success_policy: "group"  # group=同行程内成功停止；all=任一成功停止全部；none=不自动停止
   max_orders: 0         # 全局最多成功订单数（0=不限）；达到后停止全部账号确认新订单
-  transaction_gap: 0.5  # 命中后交易链路各步之间的短节流（与轮询间隔解耦）
+  transaction_gap: 0.3  # 命中后交易链路各步之间的短节流（默认0.3秒，最低0.1秒；实测限流时回调）
   order_deadline: 45.0  # 从下单开始到发出确认占座请求前的预算（秒）
   order_wait_timeout: 120.0
   max_backoff: 120.0    # 限流/网络错误时的最大退避（秒）

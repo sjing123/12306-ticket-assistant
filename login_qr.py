@@ -76,6 +76,11 @@ def _contact_names(sess: RailSession) -> list[str]:
     return names
 
 
+def contact_names(sess: RailSession) -> list[str]:
+    """公开的只读联系人姓名读取，供开售预热做乘车人预检。"""
+    return _contact_names(sess)
+
+
 def verify_cookie(cookie: str):
     """探活 Cookie；返回 (是否登录, 联系人姓名列表)。网络异常向上抛出。"""
     sess = RailSession(cookie, background_interval=1.2, transaction_interval=0.5)

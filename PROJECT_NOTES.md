@@ -95,3 +95,24 @@ python -m PyInstaller --noconfirm --clean --distpath "$root\dist_onedir_new" --w
 - 每次发布：在最终构建产物上计算 ZIP 的 SHA-256，并写入对应 Release 正文与 `.github/RELEASE_NOTES_TEMPLATE.md` 要求的“下载文件校验”；签名后不要改 EXE，也不要再重新压缩出不同字节。
 - 每个 Release 正文都要包含“Windows SmartScreen 提示”和“使用声明”：只认本仓库 Releases、先校验 SHA-256、确认后再点「更多信息 → 仍要运行」、不要关闭系统防护、校验不符停止使用；非官方、与 12306 无关联、自动下单真实占座、风险自担。
 - 仅更新仓库文档或 Release 正文时不需要重建便携版；如更新了随包文档并重新压缩，必须同步更新 Release 附件和校验值。历史 v1.2.2 附件保持原样。
+
+## v1.3.0 就绪预热、固定节奏调度与候补只读引导（2026-12-17）
+
+- `AccountRunner` 新增 `timeline`（`timeline.py:RunTimeline`）。时间线只记事件名、相对开售偏移、阶段耗时和计数，不记 token/Cookie/姓名/订单号；高细节的 `poll_send`/`poll_wait`/`round_routes` 用 DEBUG 级别，但始终保存在 `runner.timeline.events` 供测试断言。
+- 开售 `_prepare_sale` 顺序：等到 `sale_epoch - lead - warmup_lead` → `ServerClock.sync(samples=1~3)` → `_warmup_sale` → 等到 `sale_epoch - lead` 开始查票。`warmup_lead=max(30, 5+4*会话background_interval)`；默认会话 background=2.4 时预热提前 30 秒，开售冲刺间隔设得较大时自动提前。开售会话的 background 上限收紧为 `min(poll_interval*0.6, max(2.4, sale_interval*0.6))`，避免普通监控的较长轮询间隔拖慢预热/校时；主循环仍按自己的低速节奏等待。预热只读：`discover_query_path`、`query_unfinished_ids`、`login_qr.contact_names`；后两者失败只告警。不要把候补提交或支付接口接进预热。
+- `ServerClock.sync(samples=N)` 取 RTT 最小样本；`Date` 只有整秒，估算 `offset = DateEpoch + 0.5 - (t0+t1)/2`，`uncertainty = rtt/2 + 0.5`。旧 `sync(sess)` 默认 samples=1，测试 FakeClock 需接受 `samples` 关键字。
+- `_warmup_sale` 取到的 `_prefetched_baseline` 只供 `_execute_order` 第一次使用；消费后清空，重试/下次命中必须现场 `query_unfinished_ids`。不要把它持久化为跨次运行基线。
+- 轮询等待：`_poll_period()` 给目标周期（普通/冲刺）；主循环以 `sess.last_send_monotonic`（无则 round_started）为首发锚点，`_schedule_wait` 计算 `period - 已耗时`，开售前若会跨过边界则改为等待到 `sale_epoch`。异常退避不走周期抵扣，仍从错误时刻起等满。`_poll_delay()` 仅保留兼容测试语义。
+- 会话在 `throttle()` 中记录 `last_send_monotonic`；任何固定节奏都不能突破 RailSession 串行节流和冲刺 3 秒下限。
+- `query.py:RouteTicketCollector`：所有模式统一白名单实际到发站过滤、行去重和匹配站点副本优先。`dedupe_queries=True`（默认，预览/监控）时，前序响应出现过某白名单实际站点对，本轮跳过查该组合；`dedupe_queries=False`（购买/开售/校验）必须逐组合查询，保证备用站点的 `secretStr` 来自匹配组合（见 `test_duplicate_rows_with_different_secret_use_the_matching_query_copy`）。
+- `query.py` 新增原始 `seat_status`、`button_text`、`houbu_train_flag`、`houbu_seat_limit` 解析；`seat_waitlist_available` 为保守只读判定：字面“候补”，或 flag=1 + 无票 + 车次席别码存在 + 不在已满名单。`candidate_and_waitlist_report` 只把直接可购放进原 `results`，候补只进第二返回值/`report["waitlist"]`，绝不送入下单。
+- 候补引导：桌面 `_preview_worker` 返回 payload 现为 5 元组 `(candidates, error, target, report, waitlist_items)`；`_on_preview_done` 与 `PreviewDialog` 已按此处理。引擎轮询未命中时用同一过滤条件调 `waitlist_candidates`，仅通知/状态提示，节流键为候补签名，不另建自动提交。
+- 交易默认节流：`RuntimePolicy.transaction_gap=0.3`，`settings.parse_runtime` 缺省也为0.3，配置范围仍0.1–3.0。所有确认前落库、闸门、UNKNOWN 对账保护未改。
+- 新增测试：`tests/test_readiness.py`、`tests/test_waitlist.py`、更新 `tests/test_sale_mode.py`。全量离线回归：180 个 unittest 全绿（无需访问 12306）。
+
+## 本地同步规则（长期，2026-12-17 用户确认）
+
+- 用户日常使用的快捷方式 `C:\Users\sj070\DeskBox\脚本\12306抢票工具.lnk` 启动的是 `C:\Users\sj070\WorkBuddy\2026-12-12-23-59-46\ticket12306\启动抢票.vbs` → 同目录 `启动抢票.pyw` → `app.py` 源码版，**不是**“便携版”EXE。
+- 以后在 `C:\Users\sj070\Documents\deepseek-harness\default-workspace\12306-ticket-assistant` 完成改动并测试后，必须同时把源码、测试和说明同步到 `C:\Users\sj070\WorkBuddy\2026-12-12-23-59-46\ticket12306`（保留 `.git/.gitignore` 差异不做无谓强制覆盖；同步根目录源码/文档、`tests/`、`.github/`）。
+- 同步时不得覆盖或删除 WorkBuddy 目录里的 `config.yaml`、`cache/`（真实账号 Cookie、订单状态、偏好、日志）、`dist/` 及本地私有数据；只清理生成的 `__pycache__`/`.pytest_cache`。
+- 同步后核对两边对应文件 SHA-256 一致，并在 WorkBuddy 目录运行完整离线测试。若 WorkBuddy 中旧版 GUI 进程正在运行，不擅自终止（可能正在下单）；提醒用户关闭旧窗口后重新点快捷方式加载新代码。

@@ -43,18 +43,24 @@ def format_china_time(timestamp: float, pattern: str = "%Y-%m-%d %H:%M:%S") -> s
 
 
 class ServerClock:
-    """在本机时钟上叠加 12306 HTTP Date 头测得的偏移。"""
+    """在本机时钟上叠加 12306 HTTP Date 头测得的偏移。
+
+    HTTP Date 只有整秒精度。把服务器时刻看作 ``Date + 0.5s`` 可以把误差中心化；
+    多次采样时选用往返时延最低的样本，并记录估算不确定性供时间线日志使用。
+    """
 
     def __init__(self, now_fn=time.time):
         self._now_fn = now_fn
         self.offset = 0.0
         self.synced = False
         self.roundtrip = 0.0
+        self.uncertainty = 0.0
+        self.samples = ()
 
     def now(self) -> float:
         return float(self._now_fn()) + self.offset
 
-    def sync(self, sess) -> float:
+    def _sample(self, sess) -> dict:
         t0 = float(self._now_fn())
         resp = sess.get(CLOCK_SYNC_URL, priority="background")
         t1 = float(self._now_fn())
@@ -68,8 +74,29 @@ class ServerClock:
         if server_dt.tzinfo is None:
             server_dt = server_dt.replace(tzinfo=timezone.utc)
         server_epoch = server_dt.timestamp()
-        self.roundtrip = max(0.0, t1 - t0)
-        # Date 头只有秒级精度，以请求中点作为服务器时间的对应时刻。
-        self.offset = server_epoch - (t0 + t1) / 2.0
+        rtt = max(0.0, t1 - t0)
+        # Date 被截断到整秒，真实服务器时刻期望在 [Date, Date+1) 的中点。
+        offset = server_epoch + 0.5 - (t0 + t1) / 2.0
+        return {"offset": offset, "rtt": rtt, "date_epoch": server_epoch}
+
+    def sync(self, sess, samples: int = 1) -> float:
+        count = max(1, int(samples))
+        measured = []
+        first_error = None
+        for _ in range(count):
+            try:
+                measured.append(self._sample(sess))
+            except Exception as exc:
+                if first_error is None:
+                    first_error = exc
+                break
+        if not measured:
+            raise first_error or RuntimeError("校准服务器时间失败：没有有效样本")
+        best = min(measured, key=lambda item: item["rtt"])
+        self.offset = best["offset"]
+        self.roundtrip = best["rtt"]
+        # 往返不对称最多贡献 RTT/2，Date 整秒截断最多贡献 0.5 秒。
+        self.uncertainty = self.roundtrip / 2.0 + 0.5
+        self.samples = tuple(measured)
         self.synced = True
         return self.offset
