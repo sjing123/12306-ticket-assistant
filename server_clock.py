@@ -22,6 +22,18 @@ def parse_china_datetime(date_text: str, time_text: str) -> datetime:
     return naive.replace(tzinfo=CST)
 
 
+def estimate_sale_date(travel_date, presale_days: int = 15):
+    """按 12306 常见的预售期“含当天”口径估算开售日期。
+
+    例如预售期 15 天、乘车日期 2027-01-01：可售首日为 2026-12-18
+    （12-18 到 01-01 含首尾共 15 天），即乘车日期往前推 days-1 天。
+    """
+    days = int(presale_days)
+    if days < 1:
+        raise ValueError("预售期提前天数至少为 1 天")
+    return travel_date - timedelta(days=days - 1)
+
+
 def sale_start_datetime(target) -> datetime:
     time_text = getattr(target, "sale_time", "") or ""
     if not time_text:
@@ -30,7 +42,7 @@ def sale_start_datetime(target) -> datetime:
     if not date_text:
         travel = datetime.strptime(target.train_date, "%Y-%m-%d").date()
         days = int(getattr(target, "presale_days", 15) or 15)
-        date_text = (travel - timedelta(days=days)).strftime("%Y-%m-%d")
+        date_text = estimate_sale_date(travel, days).strftime("%Y-%m-%d")
     return parse_china_datetime(date_text, time_text)
 
 

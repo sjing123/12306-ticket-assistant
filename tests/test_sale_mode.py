@@ -84,7 +84,8 @@ class SaleTimeTest(unittest.TestCase):
             sale_time="12:45", presale_days=15,
         )
         sale_dt = sale_start_datetime(target)
-        self.assertEqual(sale_dt.strftime("%Y-%m-%d %H:%M"), "2026-12-05 12:45")
+        # 预售期 15 天按“含当天”口径：12-06 到 12-20 含首尾共 15 天。
+        self.assertEqual(sale_dt.strftime("%Y-%m-%d %H:%M"), "2026-12-06 12:45")
         self.assertEqual(sale_dt.utcoffset(), timedelta(hours=8))
         explicit = TripTarget(
             "北京南", "上海虹桥", "VNP", "AOH", "2026-12-20",

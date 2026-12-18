@@ -410,6 +410,7 @@ def candidate_and_waitlist_report(
         "depart_time": [],
         "arrive_time": [],
         "seat_or_inventory": [],
+        "not_bookable": [],
     }
 
     def add_example(key: str, item: dict):
@@ -475,6 +476,11 @@ def candidate_and_waitlist_report(
         has_secret = bool(ticket.get("secret_str"))
         if not bookable:
             removed["not_bookable"] += 1
+            add_example("not_bookable", {
+                "train_code": code,
+                "start_time": ticket.get("start_time", ""),
+                "button_text": str(ticket.get("button_text", "") or "").strip(),
+            })
         elif not has_secret:
             removed["missing_secret"] += 1
         elif not matched_seats:

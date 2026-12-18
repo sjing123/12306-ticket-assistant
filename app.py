@@ -41,7 +41,9 @@ from query import (
 )
 from session import RailSession
 from settings import read_notify_config, read_station_aliases_config
-from server_clock import format_china_time, parse_china_datetime, sale_start_datetime
+from server_clock import (
+    estimate_sale_date, format_china_time, parse_china_datetime, sale_start_datetime,
+)
 from state import OrderJournal
 from station import code_of, load_stations
 from station_rules import StationAliasRules, station_choices
@@ -92,6 +94,34 @@ def _valid_clock(value: str) -> str | None:
     if not (0 <= hour <= 23 and 0 <= minute <= 59):
         return None
     return "%02d:%02d" % (hour, minute)
+
+
+def _format_age_text(seconds: float) -> str:
+    total = int(max(0.0, seconds))
+    if total < 60:
+        return "%d 秒" % total
+    minutes, _ = divmod(total, 60)
+    if minutes < 60:
+        return "%d 分钟" % minutes
+    hours, minutes = divmod(minutes, 60)
+    if hours < 24:
+        return "%d 小时 %d 分钟" % (hours, minutes)
+    days, hours = divmod(hours, 24)
+    return "%d 天 %d 小时" % (days, hours)
+
+
+def _sale_expired_notice(sale_dt, now=None) -> str:
+    """开售时刻已过去时返回醒目的警告文案；尚未开售返回空串。"""
+    current = time.time() if now is None else float(now)
+    age = current - sale_dt.timestamp()
+    if age <= 0:
+        return ""
+    return (
+        "⚠ 开售时间已过：按当前填写的开售日期/时间，该车已于 %s 开售（已过去约 %s）。\n"
+        "如果这不是本意，请核对 12306 官方公布的开售日期后再开始；继续将不会执行完整的"
+        "开售前预热与到点冲刺，只能按已开售后的剩余冲刺/常规监控查票。"
+        % (sale_dt.strftime("%Y-%m-%d %H:%M:%S"), _format_age_text(age))
+    )
 
 
 def _exact_window(target: str, tolerance_minutes: int):
@@ -1176,7 +1206,7 @@ class App(tk.Tk):
             ),
             "accounts": (
                 "账号与登录",
-                "扫码登录后勾选本次参与的账号；不同账号还可以分别绑定不同行程。",
+                "扫码登录后勾选要使用的账号；一个账号失效只跳过它自己，不影响其他有效账号。",
                 "一个 12306 账号只绑定一个本地账号。\n换人时，请新建一个本地账号名。",
             ),
         }
@@ -1827,7 +1857,7 @@ class App(tk.Tk):
         ).pack(anchor="w")
         tk.Label(
             accounts_card.body,
-            text="勾选要参与抢票的账号。每个账号可以绑定一份独立行程；未绑定的账号跟随主界面当前行程。",
+            text="想用哪个账号就勾选哪个；只想用一个时请只勾它。失效、未检查或联系人不匹配的账号会单独跳过，不影响其他有效账号。各账号可绑定独立行程。",
             bg=SURFACE, fg=MUTED, font=("Microsoft YaHei UI", 9), justify="left",
         ).pack(anchor="w", pady=(2, 10))
         self.account_inner = tk.Frame(accounts_card.body, bg=SURFACE)
@@ -2821,26 +2851,40 @@ class App(tk.Tk):
 
     # ---------------- 启动与停止任务 ----------------
 
+    def _contact_problem_for_job(self, job):
+        """只检查一个账号；返回 None 表示该账号可自动下单。"""
+        if job.mode == MODE_WATCH:
+            return None
+        name = job.account_name
+        status = self.account_status.get(name, "未检查")
+        contacts = self.account_contacts.get(name)
+        if status != "有效" or contacts is None:
+            return "账号「%s」尚未通过登录/联系人检查（当前状态：%s）" % (name, status)
+        missing = [p for p in job.target.passengers if p not in contacts]
+        if missing:
+            return "账号「%s」的联系人中没有所选乘车人：%s" % (name, "、".join(missing))
+        return None
+
     def _contact_problems_for_jobs(self, jobs):
-        """开抢前按账号核对该账号联系人与勾选的乘车人，不可靠时不允许自动下单。"""
+        """兼容性查询接口：返回所有不适合自动下单的账号说明。"""
         problems = []
         for job in jobs:
-            if job.mode == MODE_WATCH:
-                continue
-            name = job.account_name
-            status = self.account_status.get(name, "未检查")
-            contacts = self.account_contacts.get(name)
-            if status != "有效" or contacts is None:
-                problems.append(
-                    "账号「%s」尚未通过登录/联系人检查（当前状态：%s）" % (name, status)
-                )
-                continue
-            missing = [p for p in job.target.passengers if p not in contacts]
-            if missing:
-                problems.append(
-                    "账号「%s」的联系人中没有所选乘车人：%s" % (name, "、".join(missing))
-                )
+            problem = self._contact_problem_for_job(job)
+            if problem:
+                problems.append(problem)
         return problems
+
+    def _partition_jobs_for_start(self, jobs):
+        """按账号隔离启动校验：返回 (可运行任务, [(账号名, 跳过原因)])。"""
+        runnable = []
+        skipped = []
+        for job in jobs:
+            problem = self._contact_problem_for_job(job)
+            if problem:
+                skipped.append((job.account_name, problem))
+            else:
+                runnable.append(job)
+        return runnable, skipped
 
     def start(self, mode: str):
         if self._is_busy():
@@ -2852,8 +2896,8 @@ class App(tk.Tk):
         chosen = self._chosen_accounts()
         if not chosen:
             messagebox.showwarning(
-                "还没有可用账号",
-                "请先点右上角「扫码登录」，登录并勾选要参与的账号后再开始。",
+                "还没有勾选账号",
+                "请到左侧「账号与登录」勾选你想使用的账号；账号失效时可先扫码重登或点「检查登录」。",
                 parent=self,
             )
             return
@@ -2877,27 +2921,39 @@ class App(tk.Tk):
             messagebox.showwarning("成功策略需调整", "订单上限应为 0 到 999 的整数（0 表示不限）", parent=self)
             return
         jobs = []
+        skipped_problems = []
+        skipped_names = []
         for name, cookie in chosen:
             try:
                 target = self._build_target_for_account(name, mode, base_snapshot)
             except ValueError as exc:
-                messagebox.showwarning(
-                    "账号行程需调整", "账号「%s」：%s" % (name, exc), parent=self
+                skipped_names.append(name)
+                skipped_problems.append(
+                    "账号「%s」的行程设置需调整：%s" % (name, exc)
                 )
-                return
+                continue
             jobs.append(RunnerJob(name, cookie, target, mode))
-        contact_problems = self._contact_problems_for_jobs(jobs)
-        if contact_problems:
-            detail = "\n".join("• " + item for item in contact_problems)
+        jobs, contact_skips = self._partition_jobs_for_start(jobs)
+        for name, problem in contact_skips:
+            skipped_names.append(name)
+            skipped_problems.append(problem)
+        if not jobs:
+            detail = "\n".join("• " + item for item in skipped_problems)
             messagebox.showwarning(
-                "乘车人与账号不匹配",
-                detail + "\n\n请先点右上角「检查登录」，只勾选该账号实际有的联系人；"
-                "或取消勾选不匹配的账号后再开始。",
+                "没有可运行的账号",
+                detail + "\n\n本次没有启动任何账号。请只勾选你想用的账号，"
+                "到右上角重新扫码或点「检查登录」；若提示联系人缺失，请改勾该账号实际有的乘车人。",
                 parent=self,
             )
-            self.state_var.set("未开始：请按账号核对登录态、联系人与勾选的乘车人")
-            self.log("未开始抢票：按账号校验乘车人未通过：" + "；".join(contact_problems))
+            self.state_var.set("未开始：所选账号均不可用；其他未选账号不受影响")
+            self.log("未开始：所选账号均不可运行：" + "；".join(skipped_problems))
             return
+        for item in skipped_problems:
+            self.log("已单独跳过不可用账号（不影响其他账号继续运行）：" + item)
+        skipped_note = (
+            "；已跳过账号：" + "、".join(dict.fromkeys(skipped_names))
+            if skipped_names else ""
+        )
         self._save_preferences()
         policy_overrides = {}
         if mode == MODE_SALE:
@@ -2931,12 +2987,14 @@ class App(tk.Tk):
         if len(unique_targets) == 1:
             only = unique_targets[0]
             self.state_var.set(
-                "%s运行中：%s → %s" % (label, only.from_station, only.to_station)
+                "%s运行中：%s → %s%s" % (
+                    label, only.from_station, only.to_station, skipped_note,
+                )
             )
         else:
             self.state_var.set(
-                "%s运行中：%d 个账号，%d 个独立行程（按行程分别停止）"
-                % (label, len(jobs), len(unique_targets))
+                "%s运行中：%d 个账号，%d 个独立行程（按行程分别停止）%s"
+                % (label, len(jobs), len(unique_targets), skipped_note)
             )
         self.log(
             "开始%s：%d 个账号，%d 个独立行程；成功策略=%s；订单上限=%s"
@@ -3309,7 +3367,7 @@ class SaleModeDialog(tk.Toplevel):
         self.sale_time_var = tk.StringVar(value=cfg["sale_time"])
         self.presale_days_var = tk.StringVar(value=str(int(cfg["presale_days"])))
         travel_date = datetime.datetime.strptime(target.train_date, "%Y-%m-%d").date()
-        default_sale_date = travel_date - datetime.timedelta(days=int(cfg["presale_days"]))
+        default_sale_date = estimate_sale_date(travel_date, int(cfg["presale_days"]))
         self.sale_date_var = tk.StringVar(value=default_sale_date.strftime("%Y-%m-%d"))
         self.lead_var = tk.StringVar(value="%g" % float(cfg["sale_lead_seconds"]))
         self.window_var = tk.StringVar(value="%g" % float(cfg["sale_window_seconds"]))
@@ -3382,7 +3440,7 @@ class SaleModeDialog(tk.Toplevel):
             anchor="w", pady=(6, 0),
         )
         tk.Label(
-            date_col, text="默认 = 乘车日期 − 提前天数，可直接修改。", bg=SURFACE,
+            date_col, text="默认含当天：乘车日期提前 N−1 天，可修改。", bg=SURFACE,
             fg=MUTED, font=("Microsoft YaHei UI", 8), justify="left",
         ).pack(anchor="w", pady=(5, 0))
 
@@ -3405,7 +3463,7 @@ class SaleModeDialog(tk.Toplevel):
             days_row, text="重算日期", style="Small.TButton", command=self._recalculate_date,
         ).pack(side="left")
         tk.Label(
-            days_col, text="官方口径可能相差一天，请以 12306 公告为准。", bg=SURFACE,
+            days_col, text="默认 15 天（含当天）；以 12306 公告为准。", bg=SURFACE,
             fg=MUTED, font=("Microsoft YaHei UI", 8),
         ).pack(anchor="w", pady=(5, 0))
 
@@ -3447,6 +3505,7 @@ class SaleModeDialog(tk.Toplevel):
             ).pack(side="left", padx=(5, 0))
 
         self.plan_var = tk.StringVar(value="")
+        self.expired_var = tk.StringVar(value="")
         plan_box = tk.Frame(body, bg=PRIMARY_SOFT)
         plan_box.pack(fill="x", pady=(14, 0))
         tk.Label(
@@ -3459,8 +3518,14 @@ class SaleModeDialog(tk.Toplevel):
             font=("Microsoft YaHei UI", 9),
         ).pack(anchor="w", fill="x", padx=14, pady=(0, 10))
 
+        self.warning_label = tk.Label(
+            body, textvariable=self.expired_var, bg=RED_SOFT, fg=RED_DARK,
+            font=("Microsoft YaHei UI", 9, "bold"), justify="left", anchor="w",
+            wraplength=850, padx=12, pady=8,
+        )
         actions = tk.Frame(body, bg=SURFACE)
         actions.pack(fill="x", pady=(14, 0))
+        self._actions_frame = actions
         tk.Label(
             actions, text="请保持电脑唤醒、网络稳定、登录有效；冲刺结束后继续常规监控。",
             bg=SURFACE, fg=MUTED, font=("Microsoft YaHei UI", 8),
@@ -3494,7 +3559,7 @@ class SaleModeDialog(tk.Toplevel):
             if not (1 <= days <= 60):
                 raise ValueError
             travel = datetime.datetime.strptime(self.target.train_date, "%Y-%m-%d").date()
-            self.sale_date_var.set((travel - datetime.timedelta(days=days)).strftime("%Y-%m-%d"))
+            self.sale_date_var.set(estimate_sale_date(travel, days).strftime("%Y-%m-%d"))
         except ValueError:
             messagebox.showwarning("提前天数", "提前天数应为 1 到 60 的整数。", parent=self)
 
@@ -3523,18 +3588,25 @@ class SaleModeDialog(tk.Toplevel):
             sale_dt, date_text, sale_time, lead, window, interval, days = self._parse_timing()
         except (ValueError, TypeError):
             self.plan_var.set("请检查开售日期、起售时间与节奏参数。")
+            self.expired_var.set("")
+            if self.warning_label.winfo_manager():
+                self.warning_label.pack_forget()
             return
         epoch = sale_dt.timestamp()
         wake = format_china_time(epoch - lead, "%H:%M:%S")
         end = format_china_time(epoch + window, "%H:%M:%S")
-        prefix = ""
-        if epoch < time.time():
-            prefix = "注意：该开售时间已过，将直接进入冲刺窗口或常规监控。\n"
+        notice = _sale_expired_notice(sale_dt)
+        self.expired_var.set(notice)
+        if notice:
+            if not self.warning_label.winfo_manager():
+                self.warning_label.pack(fill="x", pady=(10, 0), before=self._actions_frame)
+        elif self.warning_label.winfo_manager():
+            self.warning_label.pack_forget()
         self.plan_var.set(
-            "%s计划：%s %s 开售；%s 开始待命查票，开售后冲刺 %g 秒（约至 %s），"
-            "冲刺间隔 %g 秒，之后继续常规监控捡漏。\n默认按乘车日期提前 %d 天估算开售日期。"
+            "计划：%s %s 开售；%s 开始待命查票，开售后冲刺 %g 秒（约至 %s），"
+            "冲刺间隔 %g 秒，之后继续常规监控捡漏。\n开售日期按预售期 %d 天（含当天）估算，可直接修改；最终以 12306 公告为准。"
             % (
-                prefix, date_text, sale_time, wake, window, end, interval, days,
+                date_text, sale_time, wake, window, end, interval, days,
             )
         )
 
@@ -3544,6 +3616,14 @@ class SaleModeDialog(tk.Toplevel):
         except (ValueError, TypeError) as exc:
             messagebox.showwarning("开售模式配置需调整", str(exc), parent=self)
             return
+        notice = _sale_expired_notice(sale_dt)
+        if notice:
+            if not messagebox.askyesno(
+                "开售时间已过，请确认开售日期",
+                notice + "\n\n是否仍要按已开售状态继续查询？\n选择「否」将返回修改开售日期。",
+                parent=self,
+            ):
+                return
         self.app.sale_cfg.update({
             "sale_date": sale_dt.strftime("%Y-%m-%d"),
             "sale_time": sale_time,

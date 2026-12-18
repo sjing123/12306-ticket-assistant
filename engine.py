@@ -26,8 +26,8 @@ from order import (
 )
 from power_guard import keep_system_awake
 from query import (
-    RouteTicketCollector, discover_query_path, pick, query, resolve_query_url,
-    ticket_row_key, waitlist_candidates,
+    RouteTicketCollector, candidate_and_waitlist_report, discover_query_path, pick,
+    query, resolve_query_url, ticket_row_key,
 )
 from session import RailSession
 from server_clock import ServerClock, format_china_time, sale_start_epoch
@@ -61,6 +61,45 @@ def _outcome_status_text(outcome: RunOutcome) -> str:
         OUTCOME_EXHAUSTED: "达到上限",
         OUTCOME_ERROR: "异常",
     }.get(outcome.kind, outcome.kind)
+
+
+_NO_HIT_REASON_LABELS = (
+    ("not_bookable", "暂不可订/无票"),
+    ("missing_secret", "缺少下单凭证"),
+    ("excluded_trains", "命中排除车次"),
+    ("train_type", "车次类型不符"),
+    ("depart_time", "出发时间窗排除"),
+    ("arrive_time", "到达时间窗排除"),
+    ("seat_or_inventory", "席别/余票不足"),
+)
+
+
+def no_hit_reason_text(report: dict, skip=()) -> str:
+    """把候选过滤报告压缩成一行可操作原因，用于未命中状态与日志。"""
+    removed = report.get("removed") or {}
+    examples = report.get("examples") or {}
+    parts = []
+    for key, label in _NO_HIT_REASON_LABELS:
+        if key in skip:
+            continue
+        count = int(removed.get(key, 0) or 0)
+        if count <= 0:
+            continue
+        sample = ""
+        items = examples.get(key) or []
+        if items:
+            item = items[0]
+            code = str(item.get("train_code") or "").strip()
+            if key == "arrive_time":
+                clock = str(item.get("arrive_time") or "").strip()
+            elif key in ("depart_time", "not_bookable"):
+                clock = str(item.get("start_time") or "").strip()
+            else:
+                clock = ""
+            sample = " ".join(part for part in (code, clock) if part)
+        suffix = "（如 %s）" % sample if sample else ""
+        parts.append("%s %d 趟%s" % (label, count, suffix))
+    return "、".join(parts)
 
 
 class CommitGate:
@@ -580,13 +619,8 @@ class AccountRunner:
                         "白名单允许站点共 %d 趟车" % page_count
                         if len(route_options) > 1 else "本页 %d 趟车" % page_count
                     )
-                    # 开售前返回的还是未开售/历史状态，不据此提示候补；开售后才提示。
-                    waitlist_phase_ok = (
-                        self.mode != MODE_SALE or self._sale_epoch is None
-                        or self.clock.now() >= self._sale_epoch
-                    )
-                    waitlist_matches = waitlist_candidates(
-                        allowed_tickets, self.target.trains, self.target.seats,
+                    _direct_matches, waitlist_matches, report = candidate_and_waitlist_report(
+                        allowed_tickets, self.target.trains or None, self.target.seats,
                         passenger_count=passenger_count,
                         exclude_trains=self.target.exclude_trains,
                         train_types=self.target.train_types,
@@ -595,7 +629,55 @@ class AccountRunner:
                         arrive_from=self.target.arrive_from,
                         arrive_to=self.target.arrive_to,
                         sort_by=self.target.sort_by,
-                    ) if waitlist_phase_ok else []
+                    )
+                    diagnosis = no_hit_reason_text(report)
+                    # 指定了优先车次时，再按“其余条件不变、放开名单”查一遍：
+                    # 告诉用户是否只是被优先名单挡住，或哪些窗格排掉了邻车。
+                    if self.target.trains:
+                        alt_found, _alt_waitlist, alt_report = candidate_and_waitlist_report(
+                            allowed_tickets, None, self.target.seats,
+                            passenger_count=passenger_count,
+                            exclude_trains=self.target.exclude_trains,
+                            train_types=self.target.train_types,
+                            depart_from=self.target.depart_from,
+                            depart_to=self.target.depart_to,
+                            arrive_from=self.target.arrive_from,
+                            arrive_to=self.target.arrive_to,
+                            sort_by=self.target.sort_by,
+                        )
+                        priority_codes = {str(code).upper() for code in self.target.trains}
+                        alternatives = [
+                            (ticket, seat) for ticket, seat in alt_found
+                            if str(ticket.get("train_code", "")).upper() not in priority_codes
+                        ]
+                        alt_note = ""
+                        if alternatives:
+                            alt_codes = []
+                            for ticket, _seat in alternatives:
+                                code = str(ticket.get("train_code", "")).upper()
+                                if code not in alt_codes:
+                                    alt_codes.append(code)
+                            alt_note = "放开优先名单后另有 %d 个可购组合（%s）" % (
+                                len(alternatives), "、".join(alt_codes[:4]),
+                            )
+                        else:
+                            alt_detail = no_hit_reason_text(
+                                alt_report,
+                                skip=("not_bookable", "missing_secret", "excluded_trains"),
+                            )
+                            if alt_detail:
+                                alt_note = "优先名单外：" + alt_detail
+                        if alt_note:
+                            diagnosis = "；".join(part for part in (diagnosis, alt_note) if part)
+                    if not diagnosis:
+                        diagnosis = "无符合条件且可直接购买的车次"
+                    # 开售前返回的仍是未开售/历史库存，可展示筛选原因，但不据此提示候补。
+                    waitlist_phase_ok = (
+                        self.mode != MODE_SALE or self._sale_epoch is None
+                        or self.clock.now() >= self._sale_epoch
+                    )
+                    if not waitlist_phase_ok:
+                        waitlist_matches = []
                     waitlist_note = ""
                     if waitlist_matches:
                         waitlist_note = "，可候补 %d 个组合（需在12306手动提交）" % len(waitlist_matches)
@@ -651,16 +733,20 @@ class AccountRunner:
                     ):
                         self._emit_status(
                             "开售待命",
-                            "开售前查票中，第 %d 次轮询%s" % (max(1, attempt), waitlist_note),
+                            "开售前查票中，第 %d 次轮询%s；%s" % (
+                                max(1, attempt), waitlist_note, diagnosis,
+                            ),
                         )
                     else:
                         self._emit_status(
-                            "监控中", "第 %d 次轮询未命中（%s）%s" % (attempt, scope_text, waitlist_note)
+                            "监控中", "第 %d 次轮询未命中（%s）：%s%s" % (
+                                attempt, scope_text, diagnosis, waitlist_note,
+                            )
                         )
                     if attempt == 1 or attempt % 10 == 0:
                         self._log(
-                            logging.INFO, "轮询 #%d 未命中（%s；白名单外 %d 趟已忽略）",
-                            attempt, scope_text, ignored_count,
+                            logging.INFO, "轮询 #%d 未命中（%s；白名单外 %d 趟已忽略）：%s%s",
+                            attempt, scope_text, ignored_count, diagnosis, waitlist_note,
                         )
                     # 开售前待命查询只用于覆盖临界时刻，不消耗 max_retry 次数。
                     if (

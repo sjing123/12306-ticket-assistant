@@ -124,3 +124,19 @@ python -m PyInstaller --noconfirm --clean --distpath "$root\dist_onedir_new" --w
 - 即时提示：`_on_job_result` 收到 `OUTCOME_ORDERED` 即调用 `_announce_order_success`，立即更新 `state_var` 并 `messagebox.showinfo`；`_announced_order_runs` 以 `outcome.run_id` 去重，每个订单只弹一次。`_finish_run` 仅更新最终状态；若仍有未提示的旧路径订单才补弹，若有待核对且无未提示成功订单则单独警告。未改成功策略/提交闸门/停止语义。
 - WorkBuddy 同步：复制 `app.py` 与 `tests/test_app_feedback.py`，清理其根/tests `__pycache__`，保留 `config.yaml`、`cache/`。主仓库与 WorkBuddy 全量187个离线测试通过。
 - 发布：版本 `v1.3.1`；便携包由最终源码重打并上传 GitHub Release。后续如果再次修改，继续按上述同步规则并同步版本说明。
+
+## v1.3.2 开售日期含当天口径、过期警告与未命中诊断（2026-12-18）
+
+- 实测复盘：用户在 2026-12-18 12:13 对 2027-01-01 汉口→宜昌东启动开售抢票，旧默认 `乘车日期−15天` 算出 `sale_at=2026-12-17 12:15:00`（已过约一天），跳过预热/校时多采样只走普通轮询；目标 K3077 11:00→13:07 二等座当时不可订且 `houbu_seat_limit=MO`（候补已满），随后放宽车次仍保留 13:07±15 到达窗，排除了到达 12:51/13:24 的邻车，且出发窗排除了 10:35 车次。程序不是没轮询，而是配置误算+筛选过窄+目标无票。
+- 代码：`server_clock.estimate_sale_date(travel_date,presale_days)=travel_date-(days-1)`，非法 days<1 抛错；`sale_start_datetime`、`SaleModeDialog.__init__` 与 `_recalculate_date` 统一复用。`app._sale_expired_notice`/`_format_age_text` 纯函数；过期时红色 `warning_label` 放在操作按钮前方、`_update_plan` 动态显示/隐藏，`_start` 用 `askyesno` 要求确认；无效输入清空旧警告。
+- 引擎：`candidate_and_waitlist_report` 现在保留 `not_bookable` 示例；`engine.no_hit_reason_text(report,skip=())` 将 removed/examples 压缩成中文原因；`_poll_loop` 未命中时展示原因与候补提示，优先车次场景本地再做一次 `trains=None` 的相同条件筛选，不增加网络请求；不改变候补只读发送条件、提交闸门、交易状态机。
+- 回归：`tests/test_sale_guard.py` 新增6项；`tests/test_sale_mode.py` 期望改为含当天口径。全量193离线测试通过；隔离 demo 截得红色过期警告正常排版，未读取真实界面/缓存。
+- 同步：按既定规则将源码/测试/文档同步 WorkBuddy；运行中的旧窗口需关闭重开才加载新代码。本次仅本地改进并同步，未提交、未推送、未发布新 Release。
+
+## v1.3.3 多账号启动隔离（2026-12-18）
+
+- 用户反馈：保存两个账号，其中一个未登录/失效时另一个也抢不了。定位到 v1.3.1 的全局预检 `_contact_problems_for_jobs` 非空即 `return`，以及 `_build_target_for_account` 单个 ValueError 即全局返回；运行时 `Competition._run_wrapper` 本已按账号产出 OUTCOME_AUTH，不设置整组 stop_event，无需改引擎。
+- `app._contact_problem_for_job(job)` 单账号校验；`_contact_problems_for_jobs` 保持兼容；新增 `_partition_jobs_for_start(jobs)` 返回可运行任务和跳过列表。`start()` 逐账号尝试构建行程与校验：坏账号收集原因跳过，有效账号继续；状态追加“已跳过账号：…”，日志逐条记录原因且不删除凭证；仅当无可运行任务才弹“没有可运行的账号”。监控模式仍免自动下单校验。
+- UI 提示：账号页副标题/说明明确“想用哪个就勾哪个，只想用一个只勾它；一个失效只跳过自己”；未勾选账号不进入 chosen。演示截图确认新文案未溢出。
+- 测试：首次误覆盖了已存在的 `tests/test_account_isolation.py`（账号身份唯一性10项），立即从 HEAD 原样恢复，新测试另存 `tests/test_account_start_isolation.py` 7项。主仓库全量 200 项通过，其中含原身份隔离10项与新增7项。
+- 发布：版本升至 v1.3.3（一并包含 v1.3.2 开售防误配/诊断与 v1.3.3 多账号隔离）；代码、新测试、文档已同步 WorkBuddy，两边全量 200 项测试通过。提交并推送 main，由最终源码重打 v1.3.3 便携包并发布 GitHub Release；以前的 v1.3.1 仍是历史版本。
