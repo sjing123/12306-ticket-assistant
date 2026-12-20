@@ -77,9 +77,9 @@ class AsyncNotifierTest(unittest.TestCase):
         def fake_bark(url, title, text):
             calls.append("bark")
 
-        with patch("notify.wecom", side_effect=fake_wecom), \
-                patch("notify.serverchan", side_effect=fake_serverchan), \
-                patch("notify.bark", side_effect=fake_bark):
+        with patch("ticket_core.notify.wecom", side_effect=fake_wecom), \
+                patch("ticket_core.notify.serverchan", side_effect=fake_serverchan), \
+                patch("ticket_core.notify.bark", side_effect=fake_bark):
             failures = send_all_sync(cfg, "标题", "正文")
         self.assertEqual(calls, ["wecom", "serverchan", "bark"])
         self.assertEqual(failures, ["企业微信"])
@@ -125,8 +125,8 @@ class CredentialLoadingTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             accounts_dir = os.path.join(directory, "accounts")
             legacy = os.path.join(directory, "cookie.txt")
-            with patch("credentials.ACCOUNTS_DIR", accounts_dir), \
-                    patch("credentials.LEGACY_COOKIE", legacy):
+            with patch("ticket_core.credentials.ACCOUNTS_DIR", accounts_dir), \
+                    patch("ticket_core.credentials.LEGACY_COOKIE", legacy):
                 path = save_account_cookie("测试/账号", "abc=1")
                 self.assertEqual(os.path.basename(path), "测试账号.txt")
                 self.assertEqual(list_accounts(), [("测试账号", "abc=1")])

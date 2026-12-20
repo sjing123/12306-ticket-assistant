@@ -1,5 +1,26 @@
 # 更新日志
 
+## v1.3.7 - 2026-12-20
+
+- 公共核心 `ticket_core/` 扩容：`check_cookie.py` 与 `notify.py`（统一采用含可选 timer_store/reconfigure 的超集实现，默认参数行为保持）迁入；根目录保持兼容 shim；现有公共核心 8 个功能模块、约 2,021 行；
+- 测试 patch 目标更新为 `ticket_core.notify.*`；全量 **200 项通过**；未提交/未推送。
+
+## v1.3.6 - 2026-12-20
+
+### 公共核心扩容：credentials / query / state
+
+- 将两版完全一致的 `credentials.py`、`query.py`、`state.py` 迁入 `ticket_core/`；根目录保留兼容 shim，原有导入不变，公开仓库 clone 即用；
+- 对应测试 patch 目标由 `credentials.*` 更新为 `ticket_core.credentials.*`；全量测试 **200 项通过**；
+- 公共核心现有 `errors / ui_kit / station_rules / credentials / query / state` 共 6 个模块，与个人版通过 `tools/sync_shared_core.py` 同步。未提交/未推送。
+
+## v1.3.5 - 2026-12-20
+
+### 公共核心包 ticket_core（代码精简阶段 3 起步，不改功能）
+
+- 新增自包含 `ticket_core/`：`errors.py`、`ui_kit.py`、`station_rules.py` 迁入公共包作为唯一编辑源；根目录三个文件改为兼容 shim，外部 `from errors/ui_kit/station_rules import ...` 保持不变，GitHub 用户 clone 后仍可直接运行；
+- `ui_kit` 新增 `DialogHeader`（统一弹窗标题栏）与既有 `ScrollFrame` 一起作为可复用 UI 原子组件；
+- 公开仓库全量测试 **200 项通过**；个人版通过 `tools/sync_shared_core.py` 同步同一份公共核心。未提交/未推送。
+
 ## v1.3.4 - 2026-12-20
 
 ### 界面自适应与滚动兜底：修复默认窗口下内容被遮挡

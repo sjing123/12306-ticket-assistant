@@ -26,8 +26,8 @@ class AccountIsolationTest(unittest.TestCase):
         self.accounts_dir = os.path.join(self._tmp.name, "accounts")
         self.legacy_cookie = os.path.join(self._tmp.name, "cookie.txt")
         self.patches = [
-            patch("credentials.ACCOUNTS_DIR", self.accounts_dir),
-            patch("credentials.LEGACY_COOKIE", self.legacy_cookie),
+            patch("ticket_core.credentials.ACCOUNTS_DIR", self.accounts_dir),
+            patch("ticket_core.credentials.LEGACY_COOKIE", self.legacy_cookie),
         ]
         for item in self.patches:
             item.start()
