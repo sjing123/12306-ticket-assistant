@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import tkinter as tk
+from tkinter import ttk
 
 
 BG = "#F2F5FA"
@@ -74,6 +75,80 @@ class Card(tk.Frame):
         )
         self.body = tk.Frame(self, bg=background)
         self.body.pack(fill="both", expand=True, padx=padding[0], pady=padding[1])
+
+
+class ScrollFrame(tk.Frame):
+    """可滚动容器：内容放进 self.inner；空间不足时出现滚动条，而不是裁剪内容。"""
+
+    def __init__(self, master, *, bg=SURFACE, horizontal=True, vertical=True, **kwargs):
+        super().__init__(master, bg=bg, **kwargs)
+        self._h_enabled = bool(horizontal)
+        self._v_enabled = bool(vertical)
+        self._scroll_state = None
+        self._last_window_size = None
+        self.canvas = tk.Canvas(self, bg=bg, highlightthickness=0, bd=0, relief="flat")
+        self.vscroll = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
+        self.xscroll = ttk.Scrollbar(self, orient="horizontal", command=self.canvas.xview)
+        self.canvas.configure(yscrollcommand=self.vscroll.set, xscrollcommand=self.xscroll.set)
+        self.canvas.grid(row=0, column=0, sticky="nsew")
+        self.grid_rowconfigure(0, weight=1)
+        self.grid_columnconfigure(0, weight=1)
+        self.inner = tk.Frame(self.canvas, bg=bg)
+        self._window = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
+        self.inner.bind("<Configure>", self._on_inner_configure)
+        self.canvas.bind("<Configure>", self._on_canvas_configure)
+        self.canvas.bind("<MouseWheel>", self._on_mousewheel)
+        self.inner.bind("<MouseWheel>", self._on_mousewheel)
+
+    def _on_inner_configure(self, _event=None):
+        self._update_scroll()
+
+    def _on_canvas_configure(self, _event=None):
+        self._update_scroll()
+
+    def _on_mousewheel(self, event):
+        if not self._v_enabled:
+            return
+        try:
+            delta = int(getattr(event, "delta", 0) or 0)
+            if delta:
+                self.canvas.yview_scroll(int(-1 * (delta / 120)), "units")
+        except tk.TclError:
+            pass
+
+    def _update_scroll(self):
+        try:
+            if not self.winfo_exists():
+                return
+            view_w = self.canvas.winfo_width()
+            view_h = self.canvas.winfo_height()
+            if view_w <= 1 or view_h <= 1:
+                return
+            req_w = max(1, self.inner.winfo_reqwidth())
+            req_h = max(1, self.inner.winfo_reqheight())
+            target_w = max(view_w, req_w)
+            target_h = max(view_h, req_h)
+            if (target_w, target_h) != self._last_window_size:
+                self.canvas.itemconfigure(self._window, width=target_w, height=target_h)
+                self._last_window_size = (target_w, target_h)
+            self.canvas.configure(scrollregion=(0, 0, target_w, target_h))
+            need_v = self._v_enabled and req_h > view_h + 1
+            need_h = self._h_enabled and req_w > view_w + 1
+            state = (need_v, need_h, view_w, view_h, req_w, req_h)
+            if state == self._scroll_state:
+                return
+            self._scroll_state = state
+            if need_v:
+                self.vscroll.grid(row=0, column=1, sticky="ns")
+            else:
+                self.vscroll.grid_remove()
+            if need_h:
+                self.xscroll.grid(row=1, column=0, sticky="ew")
+            else:
+                self.xscroll.grid_remove()
+            self.after_idle(self._update_scroll)
+        except tk.TclError:
+            return
 
 
 class LogoMark(tk.Canvas):

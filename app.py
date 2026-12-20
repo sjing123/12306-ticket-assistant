@@ -52,7 +52,7 @@ from ui_kit import (
     AMBER, AMBER_DARK, AMBER_SOFT, BG, BORDER, Card, GREEN, GREEN_DARK,
     GREEN_SOFT, INPUT_BORDER, LogoMark, MUTED, NAVY, NavItem, PRIMARY,
     PRIMARY_DARK, PRIMARY_HOVER, PRIMARY_SOFT, RED, RED_DARK, RED_SOFT,
-    ROW_BG, SIDEBAR, SIDEBAR_LINE, SIDEBAR_MUTED, SURFACE, SURFACE_ALT,
+    ROW_BG, SIDEBAR, SIDEBAR_LINE, SIDEBAR_MUTED, ScrollFrame, SURFACE, SURFACE_ALT,
     TEXT, TEXT_SECONDARY,
 )
 
@@ -670,9 +670,38 @@ class App(tk.Tk):
         }
         self._sale_dialog: SaleModeDialog | None = None
         self._build_ui()
+        self._fit_initial_window()
         self.after(120, self._drain_events)
         self.after(400, self.check_login)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _fit_initial_window(self):
+        """初始窗口按内容请求尺寸自适应（不超过屏幕可用范围）；更小屏幕由 page_scroll 滚动兜底。"""
+        try:
+            self.update_idletasks()
+            page_w = max(1, self.page_scroll.inner.winfo_reqwidth())
+            page_h = max(1, self.page_scroll.inner.winfo_reqheight())
+            self.page_scroll.canvas.configure(width=page_w, height=page_h)
+            self.update_idletasks()
+            screen_w = self.winfo_screenwidth()
+            screen_h = self.winfo_screenheight()
+            req_w = max(1220, self.winfo_reqwidth())
+            req_h = max(840, self.winfo_reqheight())
+            avail_w = max(980, screen_w - 40)
+            avail_h = max(700, screen_h - 80)
+            win_w = min(req_w, avail_w)
+            win_h = min(req_h, avail_h)
+            self.geometry(
+                "%dx%d+%d+%d"
+                % (
+                    win_w, win_h,
+                    max(0, (screen_w - win_w) // 2),
+                    max(0, (screen_h - win_h) // 2),
+                )
+            )
+            self.minsize(min(1100, win_w), min(640, win_h))
+        except tk.TclError:
+            pass
 
     # ---------------- 样式与界面 ----------------
 
@@ -871,8 +900,10 @@ class App(tk.Tk):
         self._build_header()
         self._build_action_bar()
 
-        self.page_host = tk.Frame(self.main, bg=BG)
-        self.page_host.pack(fill="both", expand=True, padx=24, pady=(10, 4))
+        # 主内容区放进可滚动容器：默认窗口自适应内容宽度；屏幕较小时显示滚动条而不裁剪页面。
+        self.page_scroll = ScrollFrame(self.main, bg=BG, horizontal=True, vertical=True)
+        self.page_scroll.pack(fill="both", expand=True, padx=24, pady=(10, 4))
+        self.page_host = self.page_scroll.inner
         self.page_host.grid_rowconfigure(0, weight=1)
         self.page_host.grid_columnconfigure(0, weight=1)
         for key in ("trip", "people", "tasks", "log", "accounts"):
@@ -3387,7 +3418,10 @@ class SaleModeDialog(tk.Toplevel):
 
         card = Card(self, padding=(22, 18))
         card.pack(fill="both", expand=True, padx=16, pady=14)
-        body = card.body
+        # 弹窗内容放进可滚动容器：默认窗口增高到完整显示；屏幕较矮时出现滚动条而不是裁剪底部按钮。
+        self.sale_scroll = ScrollFrame(card.body, bg=SURFACE, horizontal=True, vertical=True)
+        self.sale_scroll.pack(fill="both", expand=True)
+        body = self.sale_scroll.inner
 
         trip_strip = tk.Frame(body, bg=PRIMARY_SOFT)
         trip_strip.pack(fill="x")
@@ -3544,14 +3578,41 @@ class SaleModeDialog(tk.Toplevel):
             variable.trace_add("write", self._update_plan)
         self.bind("<Escape>", lambda event: self.destroy())
         self._update_plan()
-        self.update_idletasks()
+        self._fit_sale_dialog()
+        self.grab_set()
+
+    def _fit_sale_dialog(self):
+        """按内容请求尺寸自动调整开售弹窗，并限制在屏幕可用范围内；超出部分交给 sale_scroll。"""
         try:
-            x = app.winfo_rootx() + max(20, (app.winfo_width() - 980) // 2)
-            y = app.winfo_rooty() + max(20, (app.winfo_height() - 700) // 2)
-            self.geometry("980x700+%d+%d" % (max(0, x), max(0, y)))
+            self.update_idletasks()
+            content_w = max(1, self.sale_scroll.inner.winfo_reqwidth())
+            content_h = max(1, self.sale_scroll.inner.winfo_reqheight())
+            self.sale_scroll.canvas.configure(width=content_w, height=content_h)
+            self.update_idletasks()
+            screen_w = self.winfo_screenwidth()
+            screen_h = self.winfo_screenheight()
+            req_w = max(980, self.winfo_reqwidth())
+            req_h = max(700, self.winfo_reqheight())
+            avail_w = max(720, screen_w - 40)
+            avail_h = max(520, screen_h - 80)
+            win_w = min(req_w, avail_w)
+            win_h = min(req_h, avail_h)
+            try:
+                root_x = self.app.winfo_rootx()
+                root_y = self.app.winfo_rooty()
+                root_w = self.app.winfo_width()
+                root_h = self.app.winfo_height()
+                x = root_x + max(20, (root_w - win_w) // 2)
+                y = root_y + max(20, (root_h - win_h) // 2)
+            except Exception:
+                x = max(0, (screen_w - win_w) // 2)
+                y = max(0, (screen_h - win_h) // 2)
+            x = max(0, min(int(x), max(0, screen_w - win_w)))
+            y = max(0, min(int(y), max(0, screen_h - win_h)))
+            self.geometry("%dx%d+%d+%d" % (win_w, win_h, x, y))
+            self.minsize(min(900, win_w), min(540, win_h))
         except tk.TclError:
             pass
-        self.grab_set()
 
     def _recalculate_date(self):
         try:
