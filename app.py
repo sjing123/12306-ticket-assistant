@@ -28,19 +28,20 @@ from domain import (
     TRAIN_TYPE_CODES, TRAIN_TYPE_LABELS, RunnerJob, RuntimePolicy, TripTarget,
 )
 from engine import TaskCoordinator
-from errors import AccountBindingError, AuthExpired
+from errors import AccountBindingError, AuthExpired, ConfigError
 from login_qr import (
     QrLogin, STATE_EXPIRED, STATE_OK, STATE_SCANNED, resolve_account_identity,
     save_logged_in_account, verify_cookie,
 )
 from logging_utils import account_prefix, configure_logging, redact_text
-from notify import AsyncNotifier
+from notify import AsyncNotifier, send_all_sync
+from notify_dialog import NotifySettingsDialog
 from query import (
     RouteTicketCollector, candidate_and_waitlist_report, discover_query_path, query,
     train_type_key,
 )
 from session import RailSession
-from settings import read_notify_config, read_station_aliases_config
+from settings import parse_notify, read_notify_config, read_station_aliases_config, save_notify_config
 from server_clock import (
     estimate_sale_date, format_china_time, parse_china_datetime, sale_start_datetime,
 )
@@ -49,7 +50,7 @@ from station import code_of, load_stations
 from station_rules import StationAliasRules, station_choices
 from runtime_paths import app_dir, resource_dir
 from ui_kit import (
-    AMBER, AMBER_DARK, AMBER_SOFT, BG, BORDER, Card, GREEN, GREEN_DARK,
+    AMBER, AMBER_DARK, AMBER_SOFT, BG, BORDER, Card, DialogHeader, GREEN, GREEN_DARK,
     GREEN_SOFT, INPUT_BORDER, LogoMark, MUTED, NAVY, NavItem, PRIMARY,
     PRIMARY_DARK, PRIMARY_HOVER, PRIMARY_SOFT, RED, RED_DARK, RED_SOFT,
     ROW_BG, SIDEBAR, SIDEBAR_LINE, SIDEBAR_MUTED, ScrollFrame, SURFACE, SURFACE_ALT,
@@ -618,6 +619,7 @@ class App(tk.Tk):
         self._remaining = 0
         self._qr_dialog: QrDialog | None = None
         self._account_dialog: AccountManagerDialog | None = None
+        self._notify_dialog: NotifySettingsDialog | None = None
         self._preview_dialog: PreviewDialog | None = None
         self._date_dialog: CalendarDialog | None = None
 
@@ -1017,6 +1019,10 @@ class App(tk.Tk):
             right, text="检查登录", command=self.check_login, style="Soft.TButton",
         )
         self.login_btn.pack(side="right", padx=(8, 0))
+        self.notify_btn = ttk.Button(
+            right, text="通知设置", command=self.open_notify_settings, style="Soft.TButton",
+        )
+        self.notify_btn.pack(side="right", padx=(8, 0))
         self.account_chip = tk.Label(
             right, textvariable=self.account_chip_var, bg="#F1F5F9", fg=TEXT_SECONDARY,
             padx=12, pady=6, font=("Microsoft YaHei UI", 9, "bold"),
@@ -2122,6 +2128,8 @@ class App(tk.Tk):
                     self._on_task_status(payload)
                 elif kind == "preview_done":
                     self._on_preview_done(payload)
+                elif kind == "notify_test_done":
+                    self._on_notify_test_done(payload)
                 elif kind == "job_result":
                     self._on_job_result(*payload)
         except queue.Empty:
@@ -2159,6 +2167,24 @@ class App(tk.Tk):
         self._log.info(message, extra={"account": account_prefix(account)})
 
     # ---------------- 扫码与登录检查 ----------------
+
+    def open_notify_settings(self):
+        dialog = getattr(self, "_notify_dialog", None)
+        if dialog is not None and dialog.winfo_exists():
+            dialog.lift()
+            dialog.focus_set()
+            return
+        self._notify_dialog = NotifySettingsDialog(self)
+
+    def _on_notify_test_done(self, payload):
+        failures = list(payload[0] or []) if payload else []
+        dialog = getattr(self, "_notify_dialog", None)
+        if dialog is not None and dialog.winfo_exists():
+            dialog.on_test_done(failures)
+        if failures:
+            self.log("通知测试：部分渠道失败（%s），请检查配置或凭据" % "、".join(failures))
+        else:
+            self.log("通知测试已发送，请检查手机是否收到测试消息")
 
     def open_qr_dialog(self):
         if self._is_busy():

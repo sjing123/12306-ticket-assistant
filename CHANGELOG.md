@@ -1,5 +1,14 @@
 # 更新日志
 
+## v1.3.8 - 2026-12-21
+
+### 桌面端新增「通知设置」窗口（Bark / Server酱 / 企业微信机器人）
+
+- 主界面右上角新增「通知设置」按钮，弹窗可配置/查看/保存三个手机通知渠道，密钥默认圆点遮盖，可勾选「显示密钥」；
+- 支持「仅保存」和「保存并发送测试通知」；测试结果异步返回界面，不阻塞主线程；保存成功后会重新配置运行中的 `AsyncNotifier`，无需重启即可生效；
+- `settings.save_notify_config` 只原子更新 `config.yaml` 的 `runtime.notify`，保留账号、行程、站点别名等其他配置；`tests/test_notify_settings.py` 新增 2 项回归，公开版全量 **202 项通过**。
+- 首次启动如缺少 `config.yaml` 可从 `config.example.yaml` 复制（本机已生成，未提交，含配置请勿上传）。
+
 ## v1.3.7 - 2026-12-20
 
 - 公共核心 `ticket_core/` 扩容：`check_cookie.py` 与 `notify.py`（统一采用含可选 timer_store/reconfigure 的超集实现，默认参数行为保持）迁入；根目录保持兼容 shim；现有公共核心 8 个功能模块、约 2,021 行；

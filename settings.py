@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import os
+import tempfile
 from dataclasses import dataclass, replace
 from typing import Optional
 
@@ -326,6 +327,42 @@ def read_notify_config(path: str) -> NotifyConfig:
         return parse_notify((raw.get("runtime") or {}).get("notify") or {})
     except Exception:
         return NotifyConfig()
+
+
+def save_notify_config(path: str, notify: NotifyConfig) -> str:
+    """只更新 runtime.notify 三个字段，保留 config.yaml 其他配置并原子写回。"""
+    raw = {}
+    try:
+        if os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as fh:
+                loaded = yaml.safe_load(fh) or {}
+            if isinstance(loaded, dict):
+                raw = loaded
+    except Exception:
+        raw = {}
+    runtime = raw.get("runtime")
+    if not isinstance(runtime, dict):
+        runtime = {}
+        raw["runtime"] = runtime
+    runtime["notify"] = {
+        "wecom_webhook": str(notify.wecom_webhook or ""),
+        "serverchan_key": str(notify.serverchan_key or ""),
+        "bark_url": str(notify.bark_url or ""),
+    }
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix="config_", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            yaml.safe_dump(raw, fh, allow_unicode=True, sort_keys=False)
+        os.replace(tmp_path, path)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+    return path
 
 
 def read_station_aliases_config(path: str) -> StationAliasRules:
