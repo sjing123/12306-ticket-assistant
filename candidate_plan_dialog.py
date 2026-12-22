@@ -55,6 +55,8 @@ class CandidatePlanDialog(tk.Toplevel):
             run_row, textvariable=self.readonly_var, bg=SURFACE, fg=TEXT_SECONDARY,
             anchor="w", justify="left", wraplength=580, font=("Microsoft YaHei UI", 9),
         ).pack(side="left", padx=(10, 0), fill="x", expand=True)
+        self.matrix_frame = tk.Frame(body, bg=SURFACE)
+        self.matrix_frame.pack(fill="x", pady=(0, 8))
 
         issue_box = tk.Frame(body, bg=SURFACE)
         issue_box.pack(fill="x")
@@ -135,3 +137,44 @@ class CandidatePlanDialog(tk.Toplevel):
                 "、".join(parts) if parts else "无",
             )
         )
+        self._render_matrix(result)
+
+    def _render_matrix(self, result):
+        for child in self.matrix_frame.winfo_children():
+            child.destroy()
+        matrix = result.get("matrix") or []
+        target = self.target
+        seats = list(getattr(target, "seats", ()) or ())
+        if not matrix or not seats:
+            return
+        tk.Label(
+            self.matrix_frame, text="只读查询结果矩阵（行=站对，列=席别）",
+            bg=SURFACE, fg=TEXT, anchor="w", font=("Microsoft YaHei UI", 9, "bold"),
+        ).grid(row=0, column=0, sticky="w", pady=(0, 3))
+        for col, seat in enumerate(seats, 1):
+            tk.Label(
+                self.matrix_frame, text=seat, bg="#EEF4FC", fg=PRIMARY_DARK,
+                padx=8, pady=3, font=("Microsoft YaHei UI", 8, "bold"),
+            ).grid(row=0, column=col, sticky="ew", padx=1)
+        self.matrix_frame.grid_columnconfigure(0, weight=2)
+        for col in range(1, len(seats) + 1):
+            self.matrix_frame.grid_columnconfigure(col, weight=1)
+        colors = {
+            "可购": (GREEN_SOFT, GREEN_DARK),
+            "候补": ("#FFF4D6", "#92400E"),
+            "无票": (RED_SOFT, RED_DARK),
+            "无匹配车次": ("#F1F5F9", MUTED),
+        }
+        for row_index, row in enumerate(matrix, 1):
+            tk.Label(
+                self.matrix_frame, text="%s（%d 趟）" % (row["route"], row.get("train_count", 0)),
+                bg=SURFACE, fg=TEXT, anchor="w", padx=4, pady=3,
+                font=("Microsoft YaHei UI", 8),
+            ).grid(row=row_index, column=0, sticky="w")
+            for col, seat in enumerate(seats, 1):
+                status = (row.get("seats") or {}).get(seat, "—")
+                bg, fg = colors.get(status, ("#F1F5F9", TEXT_SECONDARY))
+                tk.Label(
+                    self.matrix_frame, text=status, bg=bg, fg=fg, padx=6, pady=3,
+                    font=("Microsoft YaHei UI", 8, "bold"),
+                ).grid(row=row_index, column=col, sticky="ew", padx=1, pady=1)

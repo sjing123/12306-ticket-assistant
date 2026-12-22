@@ -40,6 +40,7 @@ from logging_utils import account_prefix, configure_logging, redact_text
 from notify import AsyncNotifier, send_all_sync
 from notify_dialog import NotifySettingsDialog
 from order_review_dialog import OrderReviewDialog
+from result_card_dialog import ResultCardDialog
 from query import (
     RouteTicketCollector, candidate_and_waitlist_report, discover_query_path, query,
     train_type_key,
@@ -3440,6 +3441,10 @@ class App(tk.Tk):
             self.state_var.set("已结束（达到轮询上限）")
         else:
             self.state_var.set("已结束")
+        try:
+            ResultCardDialog(self, self._outcomes, stop_requested=stop_requested)
+        except Exception:
+            pass
         if self._close_when_done:
             self._shutdown()
 

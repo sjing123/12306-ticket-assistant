@@ -46,7 +46,45 @@ def run_readonly_check(target, cookie, *, time_mode="exact"):
             "removed": dict(report.get("removed") or {}),
             "examples": report.get("examples") or {},
             "time_mode": time_mode,
+            "matrix": _build_matrix(target, allowed_tickets, found, waitlist_found),
         }
     finally:
         if sess is not None:
             sess.close()
+
+
+def _build_matrix(target, allowed_tickets, found, waitlist_found):
+    direct = {
+        (str(t.get("from_code") or "").upper(), str(t.get("to_code") or "").upper(), seat)
+        for t, seat in found
+    }
+    waitlist = {
+        (str(t.get("from_code") or "").upper(), str(t.get("to_code") or "").upper(), seat)
+        for t, seat in waitlist_found
+    }
+    by_route = {}
+    for ticket in allowed_tickets:
+        key = (str(ticket.get("from_code") or "").upper(), str(ticket.get("to_code") or "").upper())
+        by_route.setdefault(key, []).append(ticket)
+    rows = []
+    for option in target.route_options():
+        key = (str(option.from_code).upper(), str(option.to_code).upper())
+        tickets = by_route.get(key, [])
+        cells = {}
+        for seat in target.seats:
+            if (key[0], key[1], seat) in direct:
+                cells[seat] = "可购"
+            elif (key[0], key[1], seat) in waitlist:
+                cells[seat] = "候补"
+            elif tickets:
+                cells[seat] = "无票"
+            else:
+                cells[seat] = "无匹配车次"
+        rows.append({
+            "route": option.label,
+            "from_code": key[0],
+            "to_code": key[1],
+            "train_count": len(tickets),
+            "seats": cells,
+        })
+    return rows
