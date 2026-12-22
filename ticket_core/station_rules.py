@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
-"""受控站点替换规则：只使用显式白名单，不做同城/前缀/方位词/相似度推断。
+"""受控站点候选规则：支持在一端填写多个站名（逗号/顿号/空格分隔），
+并与另一端的多个站名做两两组合；不做同城/前缀/方位词/相似度推断。
 
 规则结构按端点独立维护：
     station_aliases:
@@ -13,9 +14,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import re
 
 ENDPOINTS = ("departure", "arrival")
 ENDPOINT_LABELS = {"departure": "出发", "arrival": "到达"}
+_STATION_SEPARATORS = re.compile(r"[,，、;；/|\\\s]+")
 
 # 显式维护的初始白名单。这里的“双向”是同城站点本身的可替代关系，
 # 每一端是否启用仍由 departure / arrival 分别控制。
@@ -102,17 +105,45 @@ def parse_station_aliases(raw=None, *, include_defaults: bool = True) -> Station
 
 
 def station_choices(station: str, endpoint: str, rules: StationAliasRules, code_lookup):
-    """返回 [(站名, 电报码), ...]，目标站永远排第一，仅附加该端点白名单中的站。"""
+    """返回 [(站名, 电报码), ...]。
+
+    station 可以是单个站名，也可以是多个站名（逗号、中文逗号、顿号、分号、
+    空白分隔；也兼容“广州南和广州”这种不含冲突站名时的“和/或”写法）。
+    每个输入的站名保持用户顺序，随后附加该端点显式白名单中的可替代站；
+    调用方用 from_options × to_options 做两两组合（TripTarget.route_options）。
+    """
     if endpoint not in ENDPOINTS:
         raise ValueError("未知站点端点: %s" % endpoint)
-    primary = _clean_station(station, ENDPOINT_LABELS[endpoint] + "站")
-    choices = [(primary, code_lookup(primary))]
-    seen_codes = {str(choices[0][1]).upper()}
-    for alias in rules.aliases_for(endpoint, primary):
-        code = code_lookup(alias)
-        key = str(code).upper()
-        if key in seen_codes:
-            continue
-        choices.append((alias, code))
-        seen_codes.add(key)
+    raw = _clean_station(station, ENDPOINT_LABELS[endpoint] + "站")
+    tokens = [item.strip() for item in _STATION_SEPARATORS.split(raw) if item.strip()]
+    if not tokens:
+        raise ValueError("%s站不能为空" % ENDPOINT_LABELS[endpoint])
+    # “和/或”只有在整串不是合法站名时才作为分隔符，避免拆坏“呼和浩特”。
+    stations: list[str] = []
+    for token in tokens:
+        try:
+            code_lookup(token)
+            parts = [token]
+        except KeyError as original:
+            parts = [p.strip() for p in re.split(r"[和或]", token) if p.strip()]
+            if len(parts) <= 1:
+                raise original
+            try:
+                for part in parts:
+                    code_lookup(part)
+            except KeyError:
+                raise original
+        for part in parts:
+            if part not in stations:
+                stations.append(part)
+    choices: list[tuple[str, str]] = []
+    seen_codes: set[str] = set()
+    for primary in stations:
+        for name in (primary, *rules.aliases_for(endpoint, primary)):
+            code = code_lookup(name)
+            key = str(code).upper()
+            if key in seen_codes:
+                continue
+            choices.append((name, code))
+            seen_codes.add(key)
     return tuple(choices)

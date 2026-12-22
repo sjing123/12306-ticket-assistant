@@ -1,5 +1,15 @@
 # 更新日志
 
+## v1.3.9 - 2026-12-22
+
+### 公共版同步个人版新功能
+
+- 站点输入支持多个候选站名（逗号、顿号、空格或“和/或”），出发与到达候选做两两组合（共享 `ticket_core/station_rules.py`）。
+- 主界面右上角新增「官方候补」「待核对」按钮：
+  - 官方候补：打开 12306 官方查询页并带入当前首个出发/到达站与日期；保留既有候补候选日志+手机通知，不自动提交候补；
+  - 待核对：打开 `OrderReviewDialog`，列出 UNKNOWN/CONFIRM_SENT/WAIT_ORDER 记录，提供“打开 12306 订单页 / 确认无单 / 已有订单…”操作；确认后写入 `OrderJournal.manual_resolve`，取消不解除阻断。
+- 新增 `order_review_dialog.py` 和 `tests/test_order_review_dialog.py`；公开版全量 **206 项通过**。
+
 ## v1.3.8 - 2026-12-21
 
 ### 桌面端新增「通知设置」窗口（Bark / Server酱 / 企业微信机器人）

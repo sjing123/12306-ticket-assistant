@@ -96,6 +96,31 @@ class StationRulesTest(unittest.TestCase):
         )
         self.assertEqual(choices, (("长沙", "CSQ"), ("长沙南", "CWQ")))
 
+    def test_multiple_station_names_are_merged_without_duplicate_codes(self):
+        stations = {"广州南": "IZQ", "广州": "GZQ", "长沙": "CSQ", "长沙南": "CWQ"}
+        choices = station_choices(
+            "广州南, 广州", "departure", StationAliasRules.default(), stations.__getitem__
+        )
+        self.assertEqual(choices, (("广州南", "IZQ"), ("广州", "GZQ")))
+        # “和/或”仅在整串不是合法站名时作为分隔符；呼和浩特不会被误拆。
+        self.assertEqual(
+            station_choices("广州南和广州", "departure", StationAliasRules.default(), stations.__getitem__),
+            (("广州南", "IZQ"), ("广州", "GZQ")),
+        )
+        self.assertEqual(
+            station_choices("呼和浩特", "departure", StationAliasRules.default(),
+                            lambda name: {"呼和浩特": "HOH"}[name]),
+            (("呼和浩特", "HOH"),),
+        )
+
+    def test_from_and_to_multi_station_options_form_cross_product(self):
+        stations = {"广州南": "IZQ", "广州": "GZQ", "长沙": "CSQ", "长沙南": "CWQ"}
+        target = resolve_station_codes(_target("广州南，广州", "长沙，长沙南"), stations)
+        self.assertEqual(
+            [item.label for item in target.route_options()],
+            ["广州南→长沙", "广州南→长沙南", "广州→长沙", "广州→长沙南"],
+        )
+
 
 class RouteOptionTest(unittest.TestCase):
     def test_changsha_to_shaoyang_allows_changshanan_origin_but_not_shaoyangbei(self):

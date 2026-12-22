@@ -16,6 +16,7 @@ import tkinter as tk
 import webbrowser
 from dataclasses import replace
 from tkinter import messagebox, scrolledtext, simpledialog, ttk
+from urllib.parse import quote
 
 from credentials import (
     archive_account, list_accounts, quarantine_duplicate_accounts, safe_account_name,
@@ -36,6 +37,7 @@ from login_qr import (
 from logging_utils import account_prefix, configure_logging, redact_text
 from notify import AsyncNotifier, send_all_sync
 from notify_dialog import NotifySettingsDialog
+from order_review_dialog import OrderReviewDialog
 from query import (
     RouteTicketCollector, candidate_and_waitlist_report, discover_query_path, query,
     train_type_key,
@@ -620,6 +622,7 @@ class App(tk.Tk):
         self._qr_dialog: QrDialog | None = None
         self._account_dialog: AccountManagerDialog | None = None
         self._notify_dialog: NotifySettingsDialog | None = None
+        self._order_review_dialog: OrderReviewDialog | None = None
         self._preview_dialog: PreviewDialog | None = None
         self._date_dialog: CalendarDialog | None = None
 
@@ -1023,6 +1026,14 @@ class App(tk.Tk):
             right, text="通知设置", command=self.open_notify_settings, style="Soft.TButton",
         )
         self.notify_btn.pack(side="right", padx=(8, 0))
+        self.review_btn = ttk.Button(
+            right, text="待核对", command=self.open_order_review, style="Soft.TButton",
+        )
+        self.review_btn.pack(side="right", padx=(8, 0))
+        self.waitlist_btn = ttk.Button(
+            right, text="官方候补", command=self.open_official_waitlist, style="Soft.TButton",
+        )
+        self.waitlist_btn.pack(side="right", padx=(8, 0))
         self.account_chip = tk.Label(
             right, textvariable=self.account_chip_var, bg="#F1F5F9", fg=TEXT_SECONDARY,
             padx=12, pady=6, font=("Microsoft YaHei UI", 9, "bold"),
@@ -2186,6 +2197,48 @@ class App(tk.Tk):
         else:
             self.log("通知测试已发送，请检查手机是否收到测试消息")
 
+    @staticmethod
+    def _first_station_name(text: str) -> str:
+        value = str(text or "").strip()
+        parts = [p.strip() for p in re.split(r"[,，、;；/|\s]+", value) if p.strip()]
+        if len(parts) > 1:
+            return parts[0]
+        if re.search(r"[和或]", value):
+            return re.split(r"[和或]", value)[0].strip()
+        return value
+
+    def open_official_waitlist(self):
+        """打开 12306 官方查询页；无直接余票时由用户在官方页提交候补。"""
+        frm = self._first_station_name(self.from_var.get())
+        to = self._first_station_name(self.to_var.get())
+        date_text = str(self.date_var.get() or "").strip()
+        try:
+            frm_code = code_of(frm, self.stations)
+            to_code = code_of(to, self.stations)
+        except Exception as exc:
+            messagebox.showwarning("官方候补", "请先填写有效的出发站和到达站：%s" % redact_text(str(exc)), parent=self)
+            return
+        if not re.match(r"^\d{4}-\d{2}-\d{2}$", date_text):
+            messagebox.showwarning("官方候补", "请先填写有效的乘车日期（YYYY-MM-DD）。", parent=self)
+            return
+        url = (
+            "https://kyfw.12306.cn/otn/leftTicket/init?linktypeid=dc"
+            "&fs=%s,%s&ts=%s,%s&date=%s&flag=N,N,Y"
+            % (quote(frm), frm_code, quote(to), to_code, date_text)
+        )
+        webbrowser.open(url)
+        self.log("已打开 12306 官方查询页：%s→%s %s；无直接余票时请在官方页点击候补" % (frm, to, date_text))
+
+    def open_order_review(self):
+        dialog = getattr(self, "_order_review_dialog", None)
+        if dialog is not None and dialog.winfo_exists():
+            dialog.lift()
+            dialog.focus_set()
+            dialog._records = dialog._load_records(None)
+            dialog._build_body()
+            return
+        self._order_review_dialog = OrderReviewDialog(self, self.journal)
+
     def open_qr_dialog(self):
         if self._is_busy():
             messagebox.showinfo("提示", "请先等待当前任务、预览或登录检查结束", parent=self)
@@ -3284,7 +3337,7 @@ class App(tk.Tk):
             if uncertain:
                 extra = (
                     "\n\n另有账号订单结果待核对：\n%s\n请先到 12306 核对未完成订单；"
-                    "确认后可用命令行 main.py --resolve-run ID 解除阻断。" % uncertain_details
+                    "确认后请点击主界面右上角「待核对」按钮处理。" % uncertain_details
                 )
             unannounced = [
                 (job, outcome) for job, outcome in ordered
@@ -3302,22 +3355,10 @@ class App(tk.Tk):
                     parent=self,
                 )
             elif uncertain:
-                messagebox.showwarning(
-                    "订单结果待核对",
-                    uncertain_details + "\n\n请先到 12306 核对未完成订单。确认后可用命令行解除阻断：\n"
-                    "main.py --resolve-run ID --outcome no-order\n"
-                    "或 --outcome ordered --order-id 订单号",
-                    parent=self,
-                )
+                self.open_order_review()
         elif uncertain:
             self.state_var.set("订单结果待核对，已停止自动重试")
-            messagebox.showwarning(
-                "订单结果待核对",
-                uncertain_details + "\n\n请先到 12306 核对未完成订单。确认后可用命令行解除阻断：\n"
-                "main.py --resolve-run ID --outcome no-order\n"
-                "或 main.py --resolve-run ID --outcome ordered --order-id 订单号",
-                parent=self,
-            )
+            self.open_order_review()
         elif validated:
             self.state_var.set("链路验证通过（未锁定席位）")
             messagebox.showinfo("验证通过", "已走到确认占座前，本次没有锁定席位。", parent=self)
