@@ -61,7 +61,6 @@ from ui_kit import (
     ROW_BG, SIDEBAR, SIDEBAR_LINE, SIDEBAR_MUTED, ScrollFrame, SURFACE, SURFACE_ALT,
     TEXT, TEXT_SECONDARY,
 )
-from workflow_strip import WorkflowStrip
 
 HERE = app_dir()
 RESOURCE_DIR = resource_dir()
@@ -907,13 +906,6 @@ class App(tk.Tk):
         self.main = tk.Frame(self, bg=BG)
         self.main.pack(side="left", fill="both", expand=True)
         self._build_header()
-        self.workflow_strip = WorkflowStrip(
-            self.main,
-            on_trip=lambda: self._show_page("trip"),
-            on_check=self.open_candidate_plan,
-            on_start=self.open_sale_mode,
-        )
-        self.workflow_strip.pack(fill="x", padx=24, pady=(8, 0))
         self._build_action_bar()
 
         # 主内容区放进可滚动容器：默认窗口自适应内容宽度；屏幕较小时显示滚动条而不裁剪页面。
@@ -2296,7 +2288,10 @@ class App(tk.Tk):
         except Exception:
             exists = False
         if exists:
-            dialog.set_readonly_result(result or {}, error)
+            try:
+                dialog.set_readonly_result(result or {}, error)
+            except Exception as exc:
+                self.log("更新只读查询体检界面失败：%s" % redact_text(str(exc)))
         if error:
             self.log("只读查询体检失败：%s" % error)
         elif result:

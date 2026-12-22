@@ -8,7 +8,7 @@ from tkinter import ttk
 from candidate_plan import build_candidate_plan, summarize_plan
 from ui_kit import (
     AMBER_DARK, AMBER_SOFT, BG, Card, DialogHeader, GREEN_DARK, GREEN_SOFT,
-    MUTED, RED_DARK, RED_SOFT, SURFACE, TEXT, TEXT_SECONDARY,
+    MUTED, PRIMARY_DARK, RED_DARK, RED_SOFT, SURFACE, TEXT, TEXT_SECONDARY,
 )
 
 
@@ -108,7 +108,6 @@ class CandidatePlanDialog(tk.Toplevel):
         self.update_idletasks()
         self.geometry("860x640")
         self.minsize(720, 500)
-        self.grab_set()
 
     def set_checking(self, text="正在执行 12306 只读查询体检 …"):
         self.readonly_var.set(text)
@@ -137,7 +136,11 @@ class CandidatePlanDialog(tk.Toplevel):
                 "、".join(parts) if parts else "无",
             )
         )
-        self._render_matrix(result)
+        try:
+            self._render_matrix(result)
+        except Exception:
+            # 展示失败不影响关闭窗口；查询结果状态仍保留在上方文本里。
+            pass
 
     def _render_matrix(self, result):
         for child in self.matrix_frame.winfo_children():
