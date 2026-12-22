@@ -60,6 +60,7 @@ from ui_kit import (
     ROW_BG, SIDEBAR, SIDEBAR_LINE, SIDEBAR_MUTED, ScrollFrame, SURFACE, SURFACE_ALT,
     TEXT, TEXT_SECONDARY,
 )
+from workflow_strip import WorkflowStrip
 
 HERE = app_dir()
 RESOURCE_DIR = resource_dir()
@@ -905,6 +906,13 @@ class App(tk.Tk):
         self.main = tk.Frame(self, bg=BG)
         self.main.pack(side="left", fill="both", expand=True)
         self._build_header()
+        self.workflow_strip = WorkflowStrip(
+            self.main,
+            on_trip=lambda: self._show_page("trip"),
+            on_check=self.open_candidate_plan,
+            on_start=self.open_sale_mode,
+        )
+        self.workflow_strip.pack(fill="x", padx=24, pady=(8, 0))
         self._build_action_bar()
 
         # 主内容区放进可滚动容器：默认窗口自适应内容宽度；屏幕较小时显示滚动条而不裁剪页面。
@@ -1024,18 +1032,13 @@ class App(tk.Tk):
             right, text="检查登录", command=self.check_login, style="Soft.TButton",
         )
         self.login_btn.pack(side="right", padx=(8, 0))
-        self.notify_btn = ttk.Button(
-            right, text="通知设置", command=self.open_notify_settings, style="Soft.TButton",
-        )
-        self.notify_btn.pack(side="right", padx=(8, 0))
-        self.review_btn = ttk.Button(
-            right, text="待核对", command=self.open_order_review, style="Soft.TButton",
-        )
-        self.review_btn.pack(side="right", padx=(8, 0))
-        self.waitlist_btn = ttk.Button(
-            right, text="官方候补", command=self.open_official_waitlist, style="Soft.TButton",
-        )
-        self.waitlist_btn.pack(side="right", padx=(8, 0))
+        self.more_btn = ttk.Menubutton(right, text="更多 ▾", style="Soft.TButton")
+        self.more_menu = tk.Menu(self.more_btn, tearoff=0)
+        self.more_menu.add_command(label="通知设置", command=self.open_notify_settings)
+        self.more_menu.add_command(label="候补查询页", command=self.open_official_waitlist)
+        self.more_menu.add_command(label="待核对订单", command=self.open_order_review)
+        self.more_btn.configure(menu=self.more_menu)
+        self.more_btn.pack(side="right", padx=(8, 0))
         self.account_chip = tk.Label(
             right, textvariable=self.account_chip_var, bg="#F1F5F9", fg=TEXT_SECONDARY,
             padx=12, pady=6, font=("Microsoft YaHei UI", 9, "bold"),
