@@ -43,6 +43,18 @@ class CandidatePlanDialog(tk.Toplevel):
             bg=status_color, fg=status_fg, anchor="w", padx=10, pady=7,
             font=("Microsoft YaHei UI", 10, "bold"),
         ).pack(fill="x", pady=(0, 8))
+        run_row = tk.Frame(body, bg=SURFACE)
+        run_row.pack(fill="x", pady=(0, 8))
+        self.readonly_btn = ttk.Button(
+            run_row, text="只读查询体检（不下单）", style="Accent.TButton",
+            command=lambda: self.app.start_candidate_checkup(self),
+        )
+        self.readonly_btn.pack(side="left")
+        self.readonly_var = tk.StringVar(value="尚未进行 12306 只读查询；点击按钮检查真实车次与余票/候补状态。")
+        tk.Label(
+            run_row, textvariable=self.readonly_var, bg=SURFACE, fg=TEXT_SECONDARY,
+            anchor="w", justify="left", wraplength=580, font=("Microsoft YaHei UI", 9),
+        ).pack(side="left", padx=(10, 0), fill="x", expand=True)
 
         issue_box = tk.Frame(body, bg=SURFACE)
         issue_box.pack(fill="x")
@@ -95,3 +107,31 @@ class CandidatePlanDialog(tk.Toplevel):
         self.geometry("860x640")
         self.minsize(720, 500)
         self.grab_set()
+
+    def set_checking(self, text="正在执行 12306 只读查询体检 …"):
+        self.readonly_var.set(text)
+        try:
+            self.readonly_btn.configure(state="disabled")
+        except tk.TclError:
+            pass
+
+    def set_readonly_result(self, result, error=""):
+        try:
+            self.readonly_btn.configure(state="normal")
+        except tk.TclError:
+            pass
+        if error:
+            self.readonly_var.set("只读查询体检失败：" + str(error))
+            return
+        removed = result.get("removed") or {}
+        parts = ["%s %d" % (k, int(v)) for k, v in removed.items() if int(v or 0)]
+        self.readonly_var.set(
+            "只读查询：%d 个站对；12306 返回去重车次 %d；可购 %d；可候补 %d；被条件排除 %s"
+            % (
+                int(result.get("route_requests", 0) or 0),
+                int(result.get("unique_rows", 0) or 0),
+                int(result.get("direct_matches", 0) or 0),
+                int(result.get("waitlist_matches", 0) or 0),
+                "、".join(parts) if parts else "无",
+            )
+        )

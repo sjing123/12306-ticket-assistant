@@ -22,6 +22,7 @@ from credentials import (
     archive_account, list_accounts, quarantine_duplicate_accounts, safe_account_name,
 )
 from candidate_plan_dialog import CandidatePlanDialog
+from candidate_checkup import run_readonly_check
 from domain import (
     MODE_BUY, MODE_SALE, MODE_VALIDATE, MODE_WATCH, OUTCOME_AUTH, OUTCOME_ERROR, OUTCOME_EXHAUSTED,
     OUTCOME_ORDERED, OUTCOME_STOPPED, OUTCOME_UNCERTAIN, OUTCOME_VALIDATED,
@@ -2146,6 +2147,8 @@ class App(tk.Tk):
                     self._on_preview_done(payload)
                 elif kind == "notify_test_done":
                     self._on_notify_test_done(payload)
+                elif kind == "candidate_checkup_done":
+                    self._on_candidate_checkup_done(payload)
                 elif kind == "job_result":
                     self._on_job_result(*payload)
         except queue.Empty:
@@ -2257,6 +2260,51 @@ class App(tk.Tk):
             sale_time=str(sale_cfg.get("sale_time", "") or ""),
             now=datetime.datetime.now(),
         )
+
+    def start_candidate_checkup(self, dialog):
+        chosen = self._chosen_accounts()
+        if not chosen:
+            messagebox.showwarning(
+                "还没有可用账号",
+                "请先点右上角「扫码登录」，登录并勾选一个账号后再进行只读查询体检。",
+                parent=dialog,
+            )
+            return
+        _account, cookie = chosen[0]
+        target = dialog.target
+        time_mode_var = getattr(self, "time_mode_var", None)
+        time_mode = time_mode_var.get() if time_mode_var is not None else "exact"
+        dialog.set_checking()
+        def worker():
+            try:
+                result = run_readonly_check(target, cookie, time_mode=time_mode)
+                self.events.put(("candidate_checkup_done", (dialog, result, "")))
+            except AuthExpired as exc:
+                self.events.put(("candidate_checkup_done", (dialog, None, "登录态失效：" + redact_text(exc))))
+            except Exception as exc:
+                self.events.put(("candidate_checkup_done", (dialog, None, "查询失败：" + redact_text(exc))))
+        threading.Thread(target=worker, name="ticket-candidate-checkup", daemon=True).start()
+
+    def _on_candidate_checkup_done(self, payload):
+        dialog, result, error = payload
+        try:
+            exists = dialog is not None and dialog.winfo_exists()
+        except Exception:
+            exists = False
+        if exists:
+            dialog.set_readonly_result(result or {}, error)
+        if error:
+            self.log("只读查询体检失败：%s" % error)
+        elif result:
+            self.log(
+                "只读查询体检完成：站对 %d 个，去重车次 %d，可购 %d，可候补 %d"
+                % (
+                    int(result.get("route_requests", 0) or 0),
+                    int(result.get("unique_rows", 0) or 0),
+                    int(result.get("direct_matches", 0) or 0),
+                    int(result.get("waitlist_matches", 0) or 0),
+                )
+            )
 
     def open_qr_dialog(self):
         if self._is_busy():
