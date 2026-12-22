@@ -1,0 +1,97 @@
+# -*- coding: utf-8 -*-
+"""智能候选组合 / 开售前条件体检窗口。"""
+from __future__ import annotations
+
+import tkinter as tk
+from tkinter import ttk
+
+from candidate_plan import build_candidate_plan, summarize_plan
+from ui_kit import (
+    AMBER_DARK, AMBER_SOFT, BG, Card, DialogHeader, GREEN_DARK, GREEN_SOFT,
+    MUTED, RED_DARK, RED_SOFT, SURFACE, TEXT, TEXT_SECONDARY,
+)
+
+
+class CandidatePlanDialog(tk.Toplevel):
+    def __init__(self, app, target, *, sale_date="", sale_time="", now=None):
+        super().__init__(app)
+        self.app = app
+        self.target = target
+        self.plan = build_candidate_plan(
+            target, now=now, sale_date=sale_date, sale_time=sale_time,
+        )
+        self.title("候选组合与开售前条件体检")
+        self.configure(bg=BG)
+        self.resizable(True, True)
+        self.transient(app)
+        DialogHeader(
+            self, "候选组合 / 条件体检",
+            "开始抢票前先看：会尝试哪些站对和席别，以及哪些条件可能把候选砍得太少",
+        ).pack(fill="x")
+        card = Card(self, padding=(18, 14))
+        card.pack(fill="both", expand=True, padx=16, pady=14)
+        body = card.body
+        status = (
+            "可以开始（有提醒）" if self.plan.ok and self.plan.warnings
+            else ("可以开始" if self.plan.ok else "存在必须调整的问题")
+        )
+        status_color = GREEN_SOFT if self.plan.ok else RED_SOFT
+        status_fg = GREEN_DARK if self.plan.ok else RED_DARK
+        tk.Label(
+            body, text=status + "｜" + "候选 %d 个：站对 %d × 席别 %d"
+            % (len(self.plan.combos), self.plan.route_count, self.plan.seat_count),
+            bg=status_color, fg=status_fg, anchor="w", padx=10, pady=7,
+            font=("Microsoft YaHei UI", 10, "bold"),
+        ).pack(fill="x", pady=(0, 8))
+
+        issue_box = tk.Frame(body, bg=SURFACE)
+        issue_box.pack(fill="x")
+        if not self.plan.issues:
+            tk.Label(
+                issue_box, text="体检通过：没有发现明显问题。", bg=SURFACE, fg=GREEN_DARK,
+                anchor="w", font=("Microsoft YaHei UI", 9),
+            ).pack(fill="x", pady=2)
+        for issue in self.plan.issues:
+            if issue.level == "error":
+                bg, fg, prefix = RED_SOFT, RED_DARK, "必须调整"
+            elif issue.level == "warn":
+                bg, fg, prefix = AMBER_SOFT, AMBER_DARK, "建议调整"
+            else:
+                bg, fg, prefix = "#EAF2FF", TEXT_SECONDARY, "提示"
+            row = tk.Frame(issue_box, bg=bg)
+            row.pack(fill="x", pady=(2, 2))
+            tk.Label(
+                row, text="[%s] %s：%s" % (prefix, issue.title, issue.detail),
+                bg=bg, fg=fg, anchor="w", justify="left", wraplength=740,
+                font=("Microsoft YaHei UI", 9),
+            ).pack(fill="x", padx=8, pady=5)
+
+        tk.Label(
+            body, text="优先尝试的候选（站对优先级 → 席别优先级）",
+            bg=SURFACE, fg=TEXT, anchor="w", font=("Microsoft YaHei UI", 10, "bold"),
+        ).pack(fill="x", pady=(10, 4))
+        text_frame = tk.Frame(body, bg=SURFACE)
+        text_frame.pack(fill="both", expand=True)
+        box = tk.Text(
+            text_frame, height=12, bg=SURFACE, fg=TEXT, relief="flat",
+            font=("Microsoft YaHei UI", 9), wrap="word",
+        )
+        scroll = ttk.Scrollbar(text_frame, orient="vertical", command=box.yview)
+        box.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        box.pack(side="left", fill="both", expand=True)
+        lines = []
+        for index, combo in enumerate(self.plan.combos[:200], 1):
+            lines.append("%02d. %s  [%s→%s]" % (index, combo.label, combo.from_code, combo.to_code))
+        if len(self.plan.combos) > 200:
+            lines.append("……其余 %d 个组合未逐行显示（共 %d 个）" % (len(self.plan.combos) - 200, len(self.plan.combos)))
+        box.insert("1.0", "\n".join(lines) or "（没有可用组合）")
+        box.configure(state="disabled")
+        actions = tk.Frame(body, bg=SURFACE)
+        actions.pack(fill="x", pady=(10, 0))
+        ttk.Button(actions, text="关闭", command=self.destroy, style="Ghost.TButton").pack(side="right")
+        self.bind("<Escape>", lambda event: self.destroy())
+        self.update_idletasks()
+        self.geometry("860x640")
+        self.minsize(720, 500)
+        self.grab_set()

@@ -21,6 +21,7 @@ from urllib.parse import quote
 from credentials import (
     archive_account, list_accounts, quarantine_duplicate_accounts, safe_account_name,
 )
+from candidate_plan_dialog import CandidatePlanDialog
 from domain import (
     MODE_BUY, MODE_SALE, MODE_VALIDATE, MODE_WATCH, OUTCOME_AUTH, OUTCOME_ERROR, OUTCOME_EXHAUSTED,
     OUTCOME_ORDERED, OUTCOME_STOPPED, OUTCOME_UNCERTAIN, OUTCOME_VALIDATED,
@@ -1291,6 +1292,10 @@ class App(tk.Tk):
             trip_head, text="先确定路线和日期；中间按钮可以快速交换出发站与到达站。",
             bg=SURFACE, fg=MUTED, font=("Microsoft YaHei UI", 9),
         ).pack(side="left", padx=(10, 0), pady=(2, 0))
+        ttk.Button(
+            trip_head, text="候选组合 / 条件体检", command=self.open_candidate_plan,
+            style="Soft.TButton",
+        ).pack(side="right")
 
         fields = tk.Frame(trip_body, bg=SURFACE)
         fields.pack(fill="x")
@@ -2238,6 +2243,20 @@ class App(tk.Tk):
             dialog._build_body()
             return
         self._order_review_dialog = OrderReviewDialog(self, self.journal)
+
+    def open_candidate_plan(self):
+        try:
+            target, _interval = self._collect(MODE_WATCH)
+        except Exception as exc:
+            messagebox.showwarning("候选组合 / 条件体检", "当前行程条件无法构建：%s" % redact_text(str(exc)), parent=self)
+            return
+        sale_cfg = getattr(self, "sale_cfg", {}) or {}
+        CandidatePlanDialog(
+            self, target,
+            sale_date=str(sale_cfg.get("sale_date", "") or ""),
+            sale_time=str(sale_cfg.get("sale_time", "") or ""),
+            now=datetime.datetime.now(),
+        )
 
     def open_qr_dialog(self):
         if self._is_busy():
