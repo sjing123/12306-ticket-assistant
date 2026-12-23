@@ -514,6 +514,7 @@ class AccountRunner:
         last_hit_notice = 0.0
         last_waitlist_key = None
         last_waitlist_notice = 0.0
+        waitlist_notified = False
         route_dedupe_announced = False
         route_options = self.target.route_options()
         if len(route_options) > 1:
@@ -692,7 +693,7 @@ class AccountRunner:
                             for ticket, seat_name in waitlist_matches
                         )
                         now_mono = time.monotonic()
-                        if (
+                        if (not waitlist_notified) and (
                             signature != last_waitlist_key
                             or now_mono - last_waitlist_notice >= self.policy.hit_notice_interval
                         ):
@@ -727,6 +728,7 @@ class AccountRunner:
                             )
                             last_waitlist_key = signature
                             last_waitlist_notice = now_mono
+                            waitlist_notified = True
                     if (
                         self.mode == MODE_SALE and self._sale_epoch is not None
                         and self.clock.now() < self._sale_epoch
@@ -784,15 +786,16 @@ class AccountRunner:
                             logging.INFO, "命中 %s（%s）开车 %s %s 余票 %s",
                             hit.get("train_code"), route_label, hit.get("start_time"), seat, count_text,
                         )
-                        self.notifier.send(
-                            "12306 有余票",
-                            "%s%s %s\n%s 开车 %s %s 余票 %s"
-                            % (
-                                route_label, "（备选站点）" if route_changed else "",
-                                self.target.train_date, hit.get("train_code"),
-                                hit.get("start_time"), seat, count_text,
-                            ),
-                        )
+                        if self.mode == MODE_WATCH and signature != last_hit_key:
+                            self.notifier.send(
+                                "12306 有余票",
+                                "%s%s %s\n%s 开车 %s %s 余票 %s"
+                                % (
+                                    route_label, "（备选站点）" if route_changed else "",
+                                    self.target.train_date, hit.get("train_code"),
+                                    hit.get("start_time"), seat, count_text,
+                                ),
+                            )
                         last_hit_key = signature
                         last_hit_notice = now
                     if self.mode == MODE_WATCH:
@@ -1578,18 +1581,14 @@ class AccountRunner:
         )
         send_after = getattr(self.notifier, "send_after", None)
         if not reconciled and callable(send_after):
-            for delay, remaining in (
-                (10 * 60, "约 20 分钟"),
-                (20 * 60, "约 10 分钟"),
-                (25 * 60, "约 5 分钟"),
-            ):
-                send_after(
-                    delay,
-                    "12306 付款提醒",
-                    "账号：%s\n行程：%s\n订单号：%s\n付款剩余时间：%s。\n"
-                    "请尽快到 12306 完成支付，不付款请及时取消订单。"
-                    % (self.account, route, orders_text, remaining),
-                )
+            # 每笔成功订单只保留一次付款提醒，避免重复轰炸手机。
+            send_after(
+                15 * 60,
+                "12306 付款提醒",
+                "账号：%s\n行程：%s\n订单号：%s\n付款剩余时间：约 15 分钟。\n"
+                "请尽快到 12306 完成支付，不付款请及时取消订单。"
+                % (self.account, route, orders_text),
+            )
 
     def _record_ordered(self, run_id: int, order_ids: list[str], reason: str) -> None:
         """订单事实已确认：先更新运行闸门，再尽力落库；落库失败也不退回重试。"""
@@ -1710,6 +1709,8 @@ class Competition:
             logger.exception("状态回调异常", extra={"account": account_prefix(job.account_name)})
 
     def _notify_outcome(self, job: RunnerJob, outcome: RunOutcome) -> None:
+        if len(getattr(self, "jobs", ()) or ()) > 1:
+            return  # 多账号统一由 _notify_summary 发一条汇总
         send = getattr(self.notifier, "send", None)
         if not callable(send):
             return
@@ -1852,6 +1853,8 @@ class TaskCoordinator:
 
     def _notify_summary(self, pairs: list[tuple[RunnerJob, RunOutcome]]) -> None:
         if len(self.jobs) <= 1:
+            return
+        if pairs and all(outcome.kind == OUTCOME_ORDERED for _, outcome in pairs):
             return
         send = getattr(self.notifier, "send", None)
         if not callable(send):

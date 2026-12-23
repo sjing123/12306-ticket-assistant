@@ -150,7 +150,7 @@ class NotificationEnhancementTest(unittest.TestCase):
         self.assertIn("北京南→上海虹桥", text)
         self.assertIn("乘车人：2 位", text)
         self.assertIn("E123456", text)
-        self.assertEqual([item[0] for item in notifier.delayed], [600, 1200, 1500])
+        self.assertEqual([item[0] for item in notifier.delayed], [900])
         self.assertTrue(all(item[1] == "12306 付款提醒" for item in notifier.delayed))
 
         notifier.delayed.clear()
