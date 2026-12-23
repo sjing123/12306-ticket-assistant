@@ -245,6 +245,9 @@ class RunOutcome:
     message: str = ""
     run_id: Optional[int] = None
     reconciled: bool = False
+    observed_hits: int = 0
+    observed_train: str = ""
+    observed_seat: str = ""
 
     @property
     def order_id(self) -> str:

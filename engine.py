@@ -345,12 +345,17 @@ class AccountRunner:
         self._prefetched_baseline: Optional[frozenset[str]] = None
         self._passenger_precheck: Optional[dict] = None
         self._warmup_done = False
+        self._waitlist_log_count = 0
         self.account = job.account_name
         self.target = job.target
         self.mode = job.mode
         self._recovery_key = "recovery:" + job.job_id
 
     def _log(self, level: int, message: str, *args) -> None:
+        if "候补" in str(message) or any("候补" in str(arg) for arg in args):
+            if self._waitlist_log_count >= 5:
+                return
+            self._waitlist_log_count += 1
         logger.log(level, message, *args, extra={"account": account_prefix(self.account)})
 
     def _emit_status(self, state: str, detail: str = "") -> None:
