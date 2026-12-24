@@ -22,7 +22,7 @@ from credentials import (
     archive_account, list_accounts, quarantine_duplicate_accounts, safe_account_name,
 )
 from candidate_plan_dialog import CandidatePlanDialog
-from candidate_checkup import run_readonly_check
+from candidate_checkup import ReadonlyCheckCancelled, run_readonly_check
 from domain import (
     MODE_BUY, MODE_SALE, MODE_VALIDATE, MODE_WATCH, OUTCOME_AUTH, OUTCOME_ERROR, OUTCOME_EXHAUSTED,
     OUTCOME_ORDERED, OUTCOME_STOPPED, OUTCOME_UNCERTAIN, OUTCOME_VALIDATED,
@@ -32,6 +32,16 @@ from domain import (
 )
 from engine import TaskCoordinator
 from errors import AccountBindingError, AuthExpired, ConfigError
+from background_tasks import (
+    BackgroundTaskRegistry, HEARTBEAT_GRACE_MS, account_budget_ms, route_budget_ms,
+)
+from battle_report import build_battle_report, suggest_relaxations
+from passenger_guard import find_startup_conflicts, find_conflicting_jobs
+from scenario_store import (
+    load_scenarios, make_scenario, save_scenarios, scenario_sale_datetime, scenario_sale_key,
+)
+from single_instance import SingleInstanceLock, activate_existing_window
+from tray_support import SystemTray
 from login_qr import (
     QrLogin, STATE_EXPIRED, STATE_OK, STATE_SCANNED, resolve_account_identity,
     save_logged_in_account, verify_cookie,
@@ -675,6 +685,22 @@ class App(tk.Tk):
         self._preview_watchdog = None
         self._preview_generation = 0
         self._preview_cancel = None
+        self._task_registry = BackgroundTaskRegistry()
+        self._preview_task = None
+        self._preview_budget_seconds = 30.0
+        self._candidate_checkup_task = None
+        self._candidate_checkup_budget_seconds = 30.0
+        self._login_check_budget_seconds = 30.0
+        self._linked_stop_reasons: dict[str, str] = {}
+        self.scenarios: dict[str, dict] = load_scenarios()
+        self._scenario_dialog = None
+        self._scenario_loaded_for = ""
+        self._schedule_logged: set = set()
+        self._schedule_tick_id = None
+        self._tray = None
+        self._force_exit = False
+        self._tray_hint_shown = False
+        self._tray_exit_requested = False
 
         self._configure_styles()
         self.sale_cfg = {
@@ -690,6 +716,7 @@ class App(tk.Tk):
         self._fit_initial_window()
         self.after(120, self._drain_events)
         self.after(400, self.check_login)
+        self.after(1000, self._schedule_tick)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def _fit_initial_window(self):
@@ -1324,6 +1351,10 @@ class App(tk.Tk):
             trip_head, text="候选组合 / 条件体检", command=self.open_candidate_plan,
             style="Soft.TButton",
         ).pack(side="right")
+        ttk.Button(
+            trip_head, text="方案库", command=self.open_scenario_library,
+            style="Soft.TButton",
+        ).pack(side="right", padx=(0, 6))
 
         fields = tk.Frame(trip_body, bg=SURFACE)
         fields.pack(fill="x")
@@ -2209,6 +2240,10 @@ class App(tk.Tk):
                     self._on_notify_test_done(payload)
                 elif kind == "candidate_checkup_done":
                     self._on_candidate_checkup_done(payload)
+                elif kind == "candidate_checkup_progress":
+                    self._on_candidate_checkup_progress(payload)
+                elif kind == "tray_action":
+                    self._on_tray_action(payload)
                 elif kind == "job_result":
                     self._on_job_result(*payload)
         except queue.Empty:
@@ -2410,35 +2445,87 @@ class App(tk.Tk):
         target = dialog.target
         time_mode_var = getattr(self, "time_mode_var", None)
         time_mode = time_mode_var.get() if time_mode_var is not None else "exact"
+        if self._task_registry.active_count("checkup") > 0:
+            dialog.set_readonly_result({}, "上一次只读查询体检仍在后台收尾，请稍候再试")
+            self.log("上一次只读查询体检仍在后台收尾，本次暂不发起新体检（避免线程堆积）")
+            return
         self._candidate_checkup_dialog = dialog
         dialog.set_checking()
         self._candidate_checkup_generation = int(
             getattr(self, "_candidate_checkup_generation", 0) or 0
         ) + 1
         generation = self._candidate_checkup_generation
+        task = self._task_registry.start("checkup", generation, label="只读查询体检")
+        if task is None:
+            dialog.set_readonly_result({}, "上一次只读查询体检仍在后台收尾，请稍候再试")
+            self.log("只读查询体检并发已达上限，本次未发起")
+            return
+        self._candidate_checkup_task = task
+        budget_ms = route_budget_ms(len(target.route_options()))
+        self._candidate_checkup_budget_seconds = round(budget_ms / 1000.0, 1)
+
+        def progress(text):
+            self.events.put(("candidate_checkup_progress", (generation, text)))
+
         def worker():
             try:
-                result = run_readonly_check(target, cookie, time_mode=time_mode)
+                result = run_readonly_check(
+                    target, cookie, time_mode=time_mode,
+                    progress=progress, cancel_event=task.cancel_event,
+                )
+                if task.cancelled:
+                    return
                 self.events.put(("candidate_checkup_done", (dialog, result, "", generation)))
+            except ReadonlyCheckCancelled:
+                return
             except AuthExpired as exc:
                 self.events.put(("candidate_checkup_done", (dialog, None, "登录态失效：" + redact_text(exc), generation)))
             except Exception as exc:
                 self.events.put(("candidate_checkup_done", (dialog, None, "查询失败：" + redact_text(exc), generation)))
+            finally:
+                task.finish()
         threading.Thread(target=worker, name="ticket-candidate-checkup", daemon=True).start()
-        self._arm_watchdog("_candidate_checkup_watchdog", 30000, self._candidate_checkup_timeout)
+        self._arm_watchdog("_candidate_checkup_watchdog", budget_ms, self._candidate_checkup_timeout)
+
+    def _on_candidate_checkup_progress(self, payload):
+        generation, text = payload
+        if generation != getattr(self, "_candidate_checkup_generation", None):
+            return
+        task = self.__dict__.get("_candidate_checkup_task")
+        if task is not None and getattr(task, "generation", None) == generation:
+            task.heartbeat(str(text))
+            self._candidate_checkup_budget_seconds = round(HEARTBEAT_GRACE_MS / 1000.0, 1)
+            self._arm_watchdog(
+                "_candidate_checkup_watchdog", HEARTBEAT_GRACE_MS, self._candidate_checkup_timeout,
+            )
+        dialog = self.__dict__.get("_candidate_checkup_dialog")
+        try:
+            if dialog is not None and dialog.winfo_exists():
+                dialog.set_checking("只读查询体检：%s" % text)
+        except Exception:
+            pass
 
     def _candidate_checkup_timeout(self):
         self._candidate_checkup_watchdog = None
+        old_generation = int(getattr(self, "_candidate_checkup_generation", 0) or 0)
+        self._task_registry.cancel("checkup", old_generation)
+        self._candidate_checkup_task = None
         self._candidate_checkup_generation = int(
             getattr(self, "_candidate_checkup_generation", 0) or 0
         ) + 1
+        seconds = getattr(self, "_candidate_checkup_budget_seconds", 30.0)
         dialog = getattr(self, "_candidate_checkup_dialog", None)
         try:
             if dialog is not None and dialog.winfo_exists():
-                dialog.set_readonly_result({}, "只读查询体检超时（30 秒），已解除界面等待；请稍后重试")
+                dialog.set_readonly_result(
+                    {},
+                    "只读查询体检超时（%g 秒），已解除界面等待；后台旧查询正在收尾，完成前暂不能重试" % seconds,
+                )
         except Exception:
             pass
-        self.log("只读查询体检超时（30 秒），已解除界面等待；后台旧结果将被忽略")
+        self.log(
+            "只读查询体检超时（%g 秒），已解除界面等待；已请求取消后台查询并关闭会话，旧结果将被忽略" % seconds
+        )
 
     def _on_candidate_checkup_done(self, payload):
         dialog, result, error = payload[:3]
@@ -2446,6 +2533,7 @@ class App(tk.Tk):
         if generation is not None and generation != getattr(self, "_candidate_checkup_generation", generation):
             return
         self._cancel_watchdog("_candidate_checkup_watchdog")
+        self._candidate_checkup_task = None
         try:
             exists = dialog is not None and dialog.winfo_exists()
         except Exception:
@@ -2516,18 +2604,31 @@ class App(tk.Tk):
             self.log("没有账号 Cookie，请先点「扫码登录」")
             self.login_var.set("登录态：无账号")
             return
+        if self._task_registry.active_count("login_check") > 0:
+            self.log("上一次登录检查仍在后台收尾，本次暂不发起新检查（避免线程堆积）")
+            self.state_var.set("上一次登录检查仍在后台收尾，请稍候再试")
+            return
         self._checking_login = True
         self._login_check_generation = int(getattr(self, "_login_check_generation", 0) or 0) + 1
         generation = self._login_check_generation
+        task = self._task_registry.start("login_check", generation, label="登录检查")
+        if task is None:
+            self._checking_login = False
+            self.log("登录检查并发已达上限，本次未发起")
+            self.state_var.set("上一次登录检查仍在后台收尾，请稍候再试")
+            return
+        self._login_check_task = task
+        budget_ms = account_budget_ms(len(self.account_cookies))
+        self._login_check_budget_seconds = round(budget_ms / 1000.0, 1)
         self._update_controls()
         self.state_var.set("正在检查账号登录态与联系人 ...")
         self.log("开始检查 %d 个账号的登录态 ..." % len(self.account_cookies))
         accounts = list(self.account_cookies.items())
         threading.Thread(
-            target=self._check_login_worker, args=(accounts, generation),
+            target=self._check_login_worker, args=(accounts, generation, task),
             name="ticket-login-check", daemon=True,
         ).start()
-        self._arm_watchdog("_login_check_watchdog", 30000, self._login_check_timeout)
+        self._arm_watchdog("_login_check_watchdog", budget_ms, self._login_check_timeout)
 
     def _arm_watchdog(self, attr, delay, callback):
         try:
@@ -2552,40 +2653,56 @@ class App(tk.Tk):
         if not getattr(self, "_checking_login", False):
             return
         self._checking_login = False
-        self._login_check_generation = int(getattr(self, "_login_check_generation", 0) or 0) + 1
+        old_generation = int(getattr(self, "_login_check_generation", 0) or 0)
+        self._task_registry.cancel("login_check", old_generation)
+        self._login_check_task = None
+        self._login_check_generation = old_generation + 1
+        seconds = getattr(self, "_login_check_budget_seconds", 30.0)
         self._update_controls()
-        self.state_var.set("检查登录超时（30 秒），已解除界面等待；可稍后重试")
-        self.log("检查登录超时（30 秒），已解除界面等待；后台旧结果将被忽略")
+        self.state_var.set(
+            "检查登录超时（%g 秒），已解除界面等待；后台旧检查正在收尾，完成前暂不能重试" % seconds
+        )
+        self.log(
+            "检查登录超时（%g 秒），已解除界面等待；已请求取消后台旧检查，旧结果将被忽略" % seconds
+        )
 
-    def _check_login_worker(self, accounts, generation=None):
+    def _check_login_worker(self, accounts, generation=None, task=None):
         statuses: dict[str, str] = {}
         contacts_by_account: dict[str, list[str]] = {}
         names_union: list[str] = []
         ok = 0
-        for name, cookie in accounts:
-            try:
-                logged, names = verify_cookie(cookie)
-            except AuthExpired:
-                logged, names = False, []
-            except Exception as exc:
-                self.log("检查失败：%s" % redact_text(exc), account=name)
-                statuses[name] = "检查失败"
-                contacts_by_account[name] = []
-                continue
-            statuses[name] = "有效" if logged else "失效"
-            contacts_by_account[name] = list(names) if logged else []
-            if logged:
-                ok += 1
-                for contact_name in names:
-                    if contact_name not in names_union:
-                        names_union.append(contact_name)
-                self.log("登录有效，联系人 %d 人" % len(names), account=name)
+        try:
+            for name, cookie in accounts:
+                if task is not None and task.cancelled:
+                    return
                 try:
-                    resolve_account_identity(name, cookie)
+                    logged, names = verify_cookie(cookie)
+                except AuthExpired:
+                    logged, names = False, []
                 except Exception as exc:
-                    self.log("暂时无法确认 12306 账号唯一标识：%s" % redact_text(exc), account=name)
-            else:
-                self.log("登录态失效，请扫码登录覆盖 Cookie", account=name)
+                    self.log("检查失败：%s" % redact_text(exc), account=name)
+                    statuses[name] = "检查失败"
+                    contacts_by_account[name] = []
+                    continue
+                statuses[name] = "有效" if logged else "失效"
+                contacts_by_account[name] = list(names) if logged else []
+                if logged:
+                    ok += 1
+                    for contact_name in names:
+                        if contact_name not in names_union:
+                            names_union.append(contact_name)
+                    self.log("登录有效，联系人 %d 人" % len(names), account=name)
+                    try:
+                        resolve_account_identity(name, cookie)
+                    except Exception as exc:
+                        self.log("暂时无法确认 12306 账号唯一标识：%s" % redact_text(exc), account=name)
+                else:
+                    self.log("登录态失效，请扫码登录覆盖 Cookie", account=name)
+        finally:
+            if task is not None:
+                task.finish()
+        if task is not None and task.cancelled:
+            return
         valid_names = {name for name, status in statuses.items() if status == "有效"}
         archived = []
         try:
@@ -2611,6 +2728,7 @@ class App(tk.Tk):
         if generation is not None and generation != getattr(self, "_login_check_generation", generation):
             return
         self._cancel_watchdog("_login_check_watchdog")
+        self._login_check_task = None
         statuses, names_union, ok, total = payload[:4]
         archived_count = payload[4] if len(payload) > 4 else 0
         if len(payload) > 5 and isinstance(payload[5], dict):
@@ -2902,6 +3020,365 @@ class App(tk.Tk):
         self._save_preferences()
         self._sale_dialog = SaleModeDialog(self, target)
 
+    # ---------------- 场景方案库 / 预约启动 ----------------
+
+    def open_scenario_library(self):
+        dialog = self.__dict__.get("_scenario_dialog")
+        if dialog is not None and dialog.winfo_exists():
+            dialog.lift()
+            dialog.focus_set()
+            return
+        self._scenario_dialog = ScenarioDialog(self)
+
+    def _apply_scenario_record(self, record: dict) -> list[str]:
+        """把方案快照 + 开售节奏应用到主界面；返回当前联系人列表中缺失的乘车人。"""
+        snapshot = dict(record.get("snapshot") or {})
+        missing = self._apply_snapshot_to_ui(snapshot)
+        try:
+            self.interval_var.set(str(snapshot.get("interval", "4") or "4"))
+            policy_code = snapshot.get("success_policy", SUCCESS_STOP_GROUP)
+            self.success_policy_var.set(
+                SUCCESS_POLICY_LABELS.get(policy_code, SUCCESS_POLICY_LABELS[SUCCESS_STOP_GROUP])
+            )
+            self.max_orders_var.set(str(snapshot.get("max_orders", 0) or 0))
+        except (tk.TclError, ValueError):
+            pass
+        sale_time = str(record.get("sale_time") or snapshot.get("sale_time") or "08:00")
+        sale_date = str(record.get("sale_date") or snapshot.get("sale_date") or "")
+        try:
+            presale_days = int(record.get("presale_days", snapshot.get("presale_days", 15)) or 15)
+        except (TypeError, ValueError):
+            presale_days = 15
+        self.sale_cfg.update({
+            "sale_date": sale_date,
+            "sale_time": sale_time,
+            "presale_days": presale_days,
+            "sale_lead_seconds": float(snapshot.get("sale_lead_seconds", self.sale_cfg.get("sale_lead_seconds", 20)) or 20),
+            "sale_window_seconds": float(snapshot.get("sale_window_seconds", self.sale_cfg.get("sale_window_seconds", 180)) or 180),
+            "sale_interval": float(snapshot.get("sale_interval", self.sale_cfg.get("sale_interval", 3.0)) or 3.0),
+        })
+        self._update_dock_summary()
+        return missing
+
+    def save_scenario(
+        self, name: str, *, sale_date: str = "", sale_time: str = "08:00",
+        lead_minutes=3, auto_start: bool = False, auto_mode: str = "sale",
+    ) -> dict:
+        snapshot = self._preference_snapshot(include_bindings=False)
+        if auto_start and auto_mode == "sale" and not snapshot.get("selected_passengers"):
+            raise ValueError(
+                "预约开售抢票前必须至少勾选一位乘车人：请先到「席别与乘车人」检查登录并勾选乘车人，再保存方案"
+            )
+        try:
+            _build_target(
+                snapshot, self.stations,
+                MODE_SALE if (auto_start and auto_mode == "sale") else MODE_WATCH,
+                alias_rules=self.station_alias_rules,
+            )
+        except ValueError as exc:
+            raise ValueError("当前行程条件无效，无法保存方案：%s" % exc) from exc
+        try:
+            presale_days = int(snapshot.get("presale_days", self.sale_cfg.get("presale_days", 15)) or 15)
+        except (TypeError, ValueError):
+            presale_days = 15
+        record = make_scenario(
+            name, snapshot,
+            sale_date=sale_date, sale_time=sale_time, presale_days=presale_days,
+            auto_start=auto_start, lead_minutes=lead_minutes, auto_mode=auto_mode,
+        )
+        self.scenarios[record["name"]] = record
+        save_scenarios(self.scenarios)
+        self._schedule_logged.clear()
+        self.log(
+            "已保存场景方案「%s」：开售 %s；%s"
+            % (
+                record["name"],
+                record.get("sale_date") or "按预售期推算",
+                ("预约提前 %d 分钟自动开始" % record["lead_minutes"]) if record.get("auto_start") else "未启用预约",
+            )
+        )
+        return record
+
+    def delete_scenario(self, name: str) -> bool:
+        if name not in self.scenarios:
+            return False
+        self.scenarios.pop(name, None)
+        save_scenarios(self.scenarios)
+        self.log("已删除场景方案「%s」" % name)
+        return True
+
+    def load_scenario(self, name: str, *, notify: bool = True) -> bool:
+        record = self.scenarios.get(name)
+        if record is None:
+            return False
+        if notify and self._is_busy():
+            messagebox.showinfo("载入方案", "当前有任务或查询在进行，请稍候再载入方案。", parent=self)
+            return False
+        missing = self._apply_scenario_record(record)
+        if notify:
+            self.log("已载入场景方案「%s」到主界面" % name)
+            if missing:
+                message = (
+                    "方案「%s」已载入，但以下乘车人尚未出现在当前联系人列表：%s。"
+                    "请先检查登录并读取联系人后再开始。" % (name, "、".join(missing))
+                )
+                self.log("方案「%s」缺少联系人：%s" % (name, "、".join(missing)))
+                self.state_var.set("已载入方案「%s」；部分乘车人尚未加载，请检查登录" % name)
+                messagebox.showwarning("部分乘车人尚未加载", message, parent=self)
+            else:
+                self.state_var.set("已载入方案「%s」，可点击开始或等待预约自动启动" % name)
+        return True
+
+    def _schedule_tick(self):
+        if self.__dict__.get("_shutdown_done"):
+            return
+        try:
+            self._run_scheduled_scenarios()
+        except Exception:
+            try:
+                self._log.exception("预约调度异常（已恢复调度）")
+            except Exception:
+                pass
+        finally:
+            if not self.__dict__.get("_shutdown_done"):
+                try:
+                    self._schedule_tick_id = self.after(1000, self._schedule_tick)
+                except tk.TclError:
+                    self._schedule_tick_id = None
+
+    def _schedule_log_once(self, key: str, message: str) -> None:
+        logged = self.__dict__.get("_schedule_logged")
+        if logged is None:
+            logged = set()
+            self._schedule_logged = logged
+        if key in logged:
+            return
+        logged.add(key)
+        self.log(message)
+
+    def _run_scheduled_scenarios(self, now: float | None = None) -> str | None:
+        """检查已启用的预约方案；到开售前 N 分钟自动载入并在就绪后开始开售抢票。"""
+        now = time.time() if now is None else float(now)
+        for name, record in list(self.scenarios.items()):
+            if not record.get("auto_start"):
+                continue
+            try:
+                sale_dt = scenario_sale_datetime(record)
+                sale_key = scenario_sale_key(record)
+                sale_epoch = sale_dt.timestamp()
+            except Exception as exc:
+                self._schedule_log_once(
+                    "invalid:%s:%s" % (name, exc),
+                    "预约方案「%s」无法计算开售时间：%s；请打开方案库修正。" % (name, exc),
+                )
+                continue
+            if record.get("last_triggered_sale_at") == sale_key:
+                continue
+            try:
+                lead_minutes = max(1, min(60, int(record.get("lead_minutes", 3) or 3)))
+            except (TypeError, ValueError):
+                lead_minutes = 3
+            trigger_epoch = sale_epoch - lead_minutes * 60
+            if now < trigger_epoch:
+                continue
+            if now > sale_epoch + 180:
+                record["last_triggered_sale_at"] = sale_key
+                save_scenarios(self.scenarios)
+                self._schedule_log_once(
+                    "missed:%s:%s" % (name, sale_key),
+                    "预约方案「%s」已错过 %s 的开售时间，未自动启动（程序当时未运行或未就绪）。" % (name, sale_key),
+                )
+                continue
+            if self._is_busy() or (self._competition is not None and self._competition.is_alive()):
+                continue
+            trigger_id = "%s|%s" % (name, sale_key)
+            if self.__dict__.get("_scenario_loaded_for") != trigger_id:
+                if not self.load_scenario(name, notify=False):
+                    continue
+                self._scenario_loaded_for = trigger_id
+                self.log(
+                    "预约待命：方案「%s」已自动载入（开售 %s，提前 %d 分钟准备）"
+                    % (name, sale_key, lead_minutes)
+                )
+            chosen = self._chosen_accounts()
+            if not chosen:
+                self.state_var.set("预约待命：方案「%s」没有勾选可用账号，等待处理…" % name)
+                continue
+            ready = all(
+                self.account_status.get(account) == "有效"
+                and self.account_contacts.get(account) is not None
+                for account, _cookie in chosen
+            )
+            if not ready:
+                self.state_var.set("预约待命：方案「%s」等待登录/联系人检查完成…" % name)
+                if not self._checking_login:
+                    self.check_login()
+                continue
+            # 公共版没有开售只读观测模式：只读预约走常规监控 MODE_WATCH（不下单）。
+            mode = MODE_WATCH if record.get("auto_mode") == "observe" else MODE_SALE
+            mode_label = "只读监控" if mode == MODE_WATCH else "开售抢票"
+            self.log(
+                "预约启动：方案「%s」开售 %s，提前 %d 分钟自动开始%s"
+                % (name, sale_key, lead_minutes, mode_label)
+            )
+            self.start(mode)
+            if self._running and self._competition is not None:
+                record["last_triggered_sale_at"] = sale_key
+                save_scenarios(self.scenarios)
+                self._scenario_loaded_for = ""
+                self.log("预约启动完成：方案「%s」已进入运行状态" % name)
+                return name
+        return None
+
+    # ---------------- 系统托盘 ----------------
+
+    def _hide_to_tray(self) -> bool:
+        tray = self.__dict__.get("_tray")
+        if tray is None:
+            try:
+                tray = SystemTray(
+                    on_show=lambda: self.events.put(("tray_action", "show")),
+                    on_exit=lambda: self.events.put(("tray_action", "exit")),
+                )
+            except Exception:
+                return False
+            if not tray.start():
+                self.log("系统托盘不可用（pystray/Pillow 未安装或初始化失败）；关闭窗口将直接退出")
+                return False
+            self._tray = tray
+        try:
+            self.withdraw()
+        except tk.TclError:
+            return False
+        if not self.__dict__.get("_tray_hint_shown", False):
+            self._tray_hint_shown = True
+            self.log(
+                "窗口已隐藏到系统托盘，程序继续运行与计时（预约启动仍有效）；"
+                "双击托盘图标重新打开，右键可退出程序。"
+            )
+            try:
+                tray.notify("12306 选票助手", "已最小化到托盘，程序继续运行；预约启动仍会生效。")
+            except Exception:
+                pass
+        return True
+
+    def _on_tray_action(self, action) -> None:
+        if action == "show":
+            try:
+                self.deiconify()
+                self.lift()
+                self.focus_force()
+            except tk.TclError:
+                pass
+            return
+        if action == "exit":
+            self._tray_exit_requested = True
+            try:
+                self.deiconify()
+                self.lift()
+            except tk.TclError:
+                pass
+            self._on_close()
+
+    # ---------------- 本轮战报的下一步动作 ----------------
+
+    def continue_watch(self, minutes: int = 10) -> bool:
+        """战报「继续蹲守」：转入定时常规监控（只提醒，不下单），到点自动停止。"""
+        if self._is_busy():
+            messagebox.showinfo("继续蹲守", "当前仍有任务或查询在进行，请稍候再试。", parent=self)
+            return False
+        self.log("继续蹲守：转入 %d 分钟常规监控（只提醒，不下单）" % int(minutes))
+        self.start(MODE_WATCH)
+        if not self._running or self._competition is None:
+            return False
+        competition = self._competition
+        try:
+            self.after(
+                max(1, int(minutes)) * 60 * 1000,
+                lambda: self._auto_stop_watch(competition, int(minutes)),
+            )
+        except tk.TclError:
+            pass
+        self.state_var.set(
+            "继续蹲守：已转入 %d 分钟常规监控（只提醒，不下单；可随时点停止）" % int(minutes)
+        )
+        return True
+
+    def _auto_stop_watch(self, competition, minutes: int) -> None:
+        if self.__dict__.get("_competition") is competition and self._running and self._run_mode == MODE_WATCH:
+            self.stop()
+            self.state_var.set("继续蹲守已满 %d 分钟，已自动停止；可重新开始或放宽后重查" % int(minutes))
+            self.log("继续蹲守计时结束，已自动停止常规监控")
+
+    def _apply_relaxations(self, suggestions) -> list[str]:
+        keys = {str(item.get("key")) for item in (suggestions or ())}
+        changed = []
+        if "clear_trains" in keys and hasattr(self, "trains_var"):
+            if self.trains_var.get().strip():
+                self.trains_var.set("")
+                changed.append("取消优先车次限制")
+        if "clear_time_windows" in keys and hasattr(self, "time_mode_var"):
+            self.time_mode_var.set("range")
+            for variable, value in (
+                (self.depart_from_var, "00:00"), (self.depart_to_var, "23:59"),
+                (self.arrive_from_var, "00:00"), (self.arrive_to_var, "23:59"),
+            ):
+                variable.set(value)
+            self.depart_enabled_var.set(False)
+            self.arrive_enabled_var.set(False)
+            try:
+                self._on_time_mode_change()
+            except Exception:
+                pass
+            changed.append("时间窗改为全天")
+        if "add_seats" in keys:
+            seats = self.__dict__.get("selected_seats")
+            if seats is None:
+                seats = []
+                self.selected_seats = seats
+            added = []
+            for seat in SEAT_CHOICES:
+                if seat not in seats:
+                    seats.append(seat)
+                    added.append(seat)
+            if added:
+                if "people" in getattr(self, "_built_pages", set()):
+                    self._render_seat_list()
+                changed.append("补充席别：" + "、".join(added))
+        return changed
+
+    def relax_and_requery(self, target=None, report=None) -> bool:
+        """战报「放宽条件重查」：一键放宽席别/时间窗/优先车次后重新只读查询。"""
+        if self._is_busy():
+            messagebox.showinfo("放宽条件重查", "当前仍有任务或查询在进行，请稍候再试。", parent=self)
+            return False
+        if target is None:
+            try:
+                target, _ = self._collect(MODE_WATCH)
+            except Exception as exc:
+                messagebox.showwarning("放宽条件重查", "当前行程条件无法读取：%s" % redact_text(str(exc)), parent=self)
+                return False
+        suggestions = suggest_relaxations(target, report)
+        if not suggestions:
+            messagebox.showinfo(
+                "放宽条件重查",
+                "当前条件已经是最宽松（席别已全选、时间窗全天、没有优先车次限制），没有可自动放宽的项；"
+                "可以手动调整出发/到达站或日期后再查询。",
+                parent=self,
+            )
+            return False
+        lines = "\n".join("• " + item["label"] for item in suggestions)
+        if not messagebox.askyesno(
+            "放宽条件重查",
+            "将对当前界面应用以下放宽：\n\n%s\n\n应用后立即重新查询可选票（只查询，不会下单）。是否继续？" % lines,
+            parent=self,
+        ):
+            return False
+        changed = self._apply_relaxations(suggestions)
+        self.log("放宽条件重查：已应用 %d 项放宽（%s）" % (len(changed), "；".join(changed) or "无变化"))
+        self.preview_tickets()
+        return True
+
     # ---------------- 可选票预览 ----------------
 
     def preview_tickets(self):
@@ -2922,27 +3399,34 @@ class App(tk.Tk):
             )
             return
         self._save_preferences()
+        if self._task_registry.active_count("preview") > 0:
+            self.log("上一次可选票查询仍在后台收尾，本次暂不发起新查询（避免线程堆积）")
+            self.state_var.set("上一次可选票查询仍在后台收尾，请稍候再试")
+            return
         self._previewing = True
         self._preview_generation = int(getattr(self, "_preview_generation", 0) or 0) + 1
         generation = self._preview_generation
-        self._preview_cancel = threading.Event()
-        cancel_event = self._preview_cancel
+        task = self._task_registry.start("preview", generation, label="查询可选票")
+        if task is None:
+            self._previewing = False
+            self.log("可选票查询并发已达上限，本次未发起")
+            self.state_var.set("上一次可选票查询仍在后台收尾，请稍候再试")
+            return
+        self._preview_task = task
+        self._preview_cancel = task.cancel_event
+        cancel_event = task.cancel_event
+        budget_ms = route_budget_ms(len(target.route_options()))
+        self._preview_budget_seconds = round(budget_ms / 1000.0, 1)
         self._update_controls()
         self.state_var.set("正在按当前选票条件查询可选票 ...")
         account, cookie = chosen[0]
         self.log("使用账号 %s 按主界面当前行程查询可选票（只查询，不会下单）" % account)
         threading.Thread(
             target=self._preview_worker,
-            args=(account, cookie, target, self.time_mode_var.get(), generation, cancel_event),
+            args=(account, cookie, target, self.time_mode_var.get(), generation, cancel_event, task),
             name="ticket-preview", daemon=True,
         ).start()
-        try:
-            old_job = getattr(self, "_preview_watchdog", None)
-            if old_job is not None:
-                self.after_cancel(old_job)
-            self._preview_watchdog = self.after(30000, self._preview_timeout)
-        except tk.TclError:
-            self._preview_watchdog = None
+        self._arm_watchdog("_preview_watchdog", budget_ms, self._preview_timeout)
 
     def _preview_timeout(self):
         self._preview_watchdog = None
@@ -2952,26 +3436,40 @@ class App(tk.Tk):
         cancel = getattr(self, "_preview_cancel", None)
         if cancel is not None:
             cancel.set()
+        old_generation = getattr(self, "_preview_generation", 0)
+        registry = self.__dict__.get("_task_registry")
+        if registry is not None:
+            registry.cancel("preview", old_generation)
+        self._preview_task = None
         self._previewing = False
         self._preview_generation = int(getattr(self, "_preview_generation", 0) or 0) + 1
         self._update_controls()
-        self.state_var.set("查询可选票超时（30 秒），已解除界面锁定；可稍后重试")
-        self.log("查询可选票超时（30 秒），已解除界面锁定；后台旧请求结果将被忽略")
+        seconds = getattr(self, "_preview_budget_seconds", 30.0)
+        self.state_var.set(
+            "查询可选票超时（%g 秒），已解除界面锁定；后台旧查询正在收尾，完成前暂不能重试" % seconds
+        )
+        self.log(
+            "查询可选票超时（%g 秒），已解除界面锁定；已请求取消后台查询并关闭会话，旧结果将被忽略" % seconds
+        )
 
     def _preview_worker(self, account, cookie, target, time_mode="exact",
-                        generation=None, cancel_event=None):
+                        generation=None, cancel_event=None, task=None):
         sess = None
 
         def cancelled():
             return cancel_event is not None and cancel_event.is_set()
 
         def progress(text):
+            if task is not None:
+                task.heartbeat(text)
             if generation is not None:
                 self.events.put(("preview_progress", (generation, text)))
 
         try:
             progress("正在初始化 12306 查询会话 …")
             sess = RailSession(cookie, background_interval=3.0, transaction_interval=0.5)
+            if task is not None:
+                task.attach_session(sess)
             sess.bootstrap()
             if cancelled():
                 return
@@ -3049,7 +3547,12 @@ class App(tk.Tk):
             ))
         finally:
             if sess is not None:
-                sess.close()
+                try:
+                    sess.close()
+                except Exception:
+                    pass
+            if task is not None:
+                task.finish()
 
     @staticmethod
     def _preview_empty_detail(target, report):
@@ -3224,6 +3727,13 @@ class App(tk.Tk):
         if generation != getattr(self, "_preview_generation", None) or not self._previewing:
             return
         self.state_var.set(str(text))
+        task = self.__dict__.get("_preview_task")
+        if task is not None and getattr(task, "generation", None) == generation:
+            task.heartbeat(str(text))
+            # 每收到一次阶段进度就续期：只要查询还在推进，就不会被固定 30 秒误杀；
+            # 真正卡住时（连续 30 秒无任何进度）才由 watchdog 解锁并取消后台会话。
+            self._preview_budget_seconds = round(HEARTBEAT_GRACE_MS / 1000.0, 1)
+            self._arm_watchdog("_preview_watchdog", HEARTBEAT_GRACE_MS, self._preview_timeout)
 
     def _on_preview_done(self, payload):
         candidates, error, target, report, waitlist_items = payload[:5]
@@ -3236,6 +3746,7 @@ class App(tk.Tk):
         except tk.TclError:
             pass
         self._preview_watchdog = None
+        self._preview_task = None
         waitlist_items = list(waitlist_items or [])
         self._previewing = False
         self._update_controls()
@@ -3469,6 +3980,10 @@ class App(tk.Tk):
             "；已跳过账号：" + "、".join(dict.fromkeys(skipped_names))
             if skipped_names else ""
         )
+        if not self._confirm_startup_conflicts(jobs):
+            self.state_var.set("未启动：检测到同行人购票冲突，已取消；请调整后再启动")
+            self.log("用户因同行人购票冲突取消启动")
+            return
         self._save_preferences()
         policy_overrides = {}
         if mode == MODE_SALE:
@@ -3483,6 +3998,7 @@ class App(tk.Tk):
         )
         self._outcomes = []
         self._announced_order_runs = set()
+        self._linked_stop_reasons = {}
         self._remaining = len(jobs)
         self._stop_requested = False
         self._run_mode = mode
@@ -3647,13 +4163,95 @@ class App(tk.Tk):
                     account=job.account_name,
                 )
 
-    def _announce_order_success(self, job, outcome):
+    def _confirm_startup_conflicts(self, jobs) -> bool:
+        """启动前同行人冲突提示：同名+同日+时段可能重叠时由用户决定是否继续。"""
+        conflicts = find_startup_conflicts(jobs)
+        if not conflicts:
+            return True
+
+        def describe(item):
+            target = item.target
+            trains = ",".join(target.trains) if target.trains else "自动选车"
+            seats = "/".join(target.seats)
+            return "账号「%s」%s→%s %s（%s · %s）" % (
+                item.account_name, target.from_station, target.to_station,
+                target.train_date, trains, seats,
+            )
+
+        lines = []
+        for item in conflicts[:8]:
+            reason = (
+                "同一车次 " + "、".join(item["shared_trains"])
+                if item.get("shared_trains") else "出行时段可能重叠"
+            )
+            lines.append(
+                "• 乘车人 %s（%s）：\n  %s\n  ↔ %s"
+                % (
+                    "、".join(item["passengers"]), reason,
+                    describe(item["a"]), describe(item["b"]),
+                )
+            )
+        if len(conflicts) > 8:
+            lines.append("…另有 %d 对冲突未列出" % (len(conflicts) - 8))
+        text = (
+            "检测到同一乘车人同一天存在可能重叠的购票任务：\n\n"
+            + "\n".join(lines)
+            + "\n\n若继续启动：任一任务成功下单或进入待核对后，系统会自动停止与它冲突的其他任务；"
+            "但两笔任务几乎同时命中时仍可能短暂并发。\n"
+            "提醒：冲突按乘车人姓名 + 日期 + 时间窗判断，同名不同人可能被误报。\n\n"
+            "建议取消启动，只保留其中一个；是否仍然继续启动？"
+        )
+        self.log("检测到同行人购票冲突可能：%d 对，等待用户确认是否继续" % len(conflicts))
+        return bool(messagebox.askyesno("同行人购票冲突提醒", text, parent=self))
+
+    def _stop_conflicting_jobs(self, job, outcome) -> list:
+        """成功下单或待核对后，联动停止与同行人时间重叠的其他下单任务。"""
+        competition = self.__dict__.get("_competition")
+        if competition is None:
+            return []
+        rows = self.__dict__.get("task_rows") or {}
+        jobs = [
+            row.get("job") for row in rows.values()
+            if isinstance(row, dict) and row.get("job") is not None
+        ]
+        if not jobs:
+            return []
+        reasons = self.__dict__.get("_linked_stop_reasons")
+        if reasons is None:
+            reasons = {}
+            self._linked_stop_reasons = reasons
+        terminal = {"已下单", "待核对", "登录失效", "达到上限", "异常", "已停止", "验证通过"}
+        stopped = []
+        for other in find_conflicting_jobs(jobs, job, outcome):
+            if other.job_id == job.job_id:
+                continue
+            row = rows.get(other.job_id) or {}
+            if row.get("status") in terminal:
+                continue
+            if outcome.kind == OUTCOME_ORDERED:
+                detail = "同行人已由账号「%s」成功购票，本账号已联动停止" % job.account_name
+            else:
+                detail = "同行人订单在账号「%s」待核对，为避免重复本账号已联动停止" % job.account_name
+            if competition.stop_job(other.job_id):
+                stopped.append(other)
+                reasons[other.job_id] = detail
+                self._on_task_status((other.job_id, "正在停止", detail))
+                self.log(
+                    "同行人防重联动停止：账号「%s」——%s" % (other.account_name, detail)
+                )
+        return stopped
+
+    def _announce_order_success(self, job, outcome, linked_stopped=()):
         key = outcome.run_id if outcome.run_id is not None else id(outcome)
         if key in self._announced_order_runs:
             return
         self._announced_order_runs.add(key)
         order_ids = ", ".join(outcome.order_ids) or "见 12306 订单页"
         tail = "；其他账号按当前成功策略处理" if self._remaining > 0 else ""
+        if linked_stopped:
+            names = "、".join("账号「%s」" % item.account_name for item in linked_stopped)
+            linked_note = "；已联动停止冲突任务：" + names
+            tail = (tail + linked_note) if tail else linked_note
         self.state_var.set(
             "账号「%s」已抢到票：订单号 %s（请在 30 分钟内支付）%s"
             % (job.account_name, order_ids, tail)
@@ -3667,13 +4265,26 @@ class App(tk.Tk):
         )
 
     def _on_job_result(self, job, outcome):
+        reasons = self.__dict__.get("_linked_stop_reasons") or {}
+        linked_reason = reasons.get(job.job_id)
+        if linked_reason and outcome.kind == OUTCOME_STOPPED:
+            outcome = replace(outcome, message=linked_reason)
+        stopped = []
+        if outcome.kind in (OUTCOME_ORDERED, OUTCOME_UNCERTAIN):
+            stopped = self._stop_conflicting_jobs(job, outcome)
         self._outcomes.append((job, outcome))
         self._remaining = max(0, self._remaining - 1)
         if outcome.kind == OUTCOME_AUTH:
             self.account_status[job.account_name] = "失效"
             self._render_accounts()
         if outcome.kind == OUTCOME_ORDERED:
-            self._announce_order_success(job, outcome)
+            if stopped:
+                self._announce_order_success(job, outcome, linked_stopped=stopped)
+            else:
+                self._announce_order_success(job, outcome)
+        elif linked_reason and outcome.kind == OUTCOME_STOPPED:
+            self._on_task_status((job.job_id, "已停止", linked_reason))
+            self.log("账号「%s」已按同行人防重规则停止" % job.account_name)
         if self._remaining == 0:
             self._finish_run()
 
@@ -3789,11 +4400,16 @@ class App(tk.Tk):
             cancel = getattr(self, "_preview_cancel", None)
             if cancel is not None:
                 cancel.set()
+            old_generation = getattr(self, "_preview_generation", 0)
+            registry = self.__dict__.get("_task_registry")
+            if registry is not None:
+                registry.cancel("preview", old_generation)
+            self._preview_task = None
             self._preview_generation = int(getattr(self, "_preview_generation", 0) or 0) + 1
             self._previewing = False
             self._update_controls()
             self.state_var.set("已取消可选票查询")
-            self.log("已取消可选票查询；后台旧请求结果将被忽略")
+            self.log("已取消可选票查询；已请求关闭后台查询会话，旧结果将被忽略，收尾完成前暂不能重试")
             return
         if not self._running or self._competition is None:
             return
@@ -3833,6 +4449,12 @@ class App(tk.Tk):
             self.stop_job_btn.configure(state="normal" if self._running else "disabled")
 
     def _on_close(self):
+        exiting = bool(self.__dict__.get("_tray_exit_requested", False)) or bool(
+            self.__dict__.get("_force_exit", False)
+        )
+        if not exiting and self._hide_to_tray():
+            return
+        self._tray_exit_requested = False
         if self._competition is not None and self._competition.is_alive():
             if self._competition.in_critical_section():
                 messagebox.showwarning(
@@ -3855,6 +4477,19 @@ class App(tk.Tk):
         if self._shutdown_done:
             return
         self._shutdown_done = True
+        registry = self.__dict__.get("_task_registry")
+        if registry is not None:
+            try:
+                registry.cancel_all()
+            except Exception:
+                pass
+        tray = self.__dict__.get("_tray")
+        if tray is not None:
+            try:
+                tray.stop()
+            except Exception:
+                pass
+            self._tray = None
         self._save_preferences()
         if self._competition is not None:
             self._competition.stop()
@@ -4767,8 +5402,16 @@ def _crash_report(text: str):
         pass
 
 
+from scenario_dialog import ScenarioDialog  # noqa: E402,F401
+
+
 def main():
     import traceback
+    lock = SingleInstanceLock()
+    if not lock.acquire():
+        # 已有实例在运行：只唤起原窗口，本进程直接退出，避免两个引擎同时抢票。
+        activate_existing_window()
+        return
     try:
         App().mainloop()
     except Exception:
@@ -4779,6 +5422,8 @@ def main():
         except Exception:
             pass
         raise
+    finally:
+        lock.release()
 
 
 if __name__ == "__main__":

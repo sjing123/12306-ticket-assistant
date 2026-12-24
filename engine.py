@@ -6,6 +6,7 @@ import logging
 import random
 import threading
 import time
+from dataclasses import replace
 from typing import Callable, Optional
 
 from domain import (
@@ -37,6 +38,7 @@ from state import (
     PHASE_TOKEN_READY, PHASE_UNKNOWN, PHASE_VALIDATED, PHASE_WAIT_ORDER,
 )
 from timeline import RunTimeline
+from passenger_guard import PassengerConflictGuard
 
 from domain import SEAT_CODE
 
@@ -311,6 +313,7 @@ class AccountRunner:
         session_factory: Optional[Callable[[str], RailSession]] = None,
         clock: Optional[ServerClock] = None,
         on_status: Optional[Callable[[RunnerJob, str, str], None]] = None,
+        conflict_guard=None,
     ):
         self.job = job
         self.policy = policy
@@ -319,6 +322,13 @@ class AccountRunner:
         self.gate = gate
         self.critical = critical
         self.stop_event = stop_event
+        self.conflict_guard = conflict_guard
+        self._run_stats = {
+            "rounds": 0, "queries": 0, "rate_limited": 0, "auth_failures": 0,
+            "other_errors": 0, "last_eligible": None, "last_waitlist": None,
+            "last_removed": None, "risk_events": 0,
+        }
+        self._request_metrics_snapshot = {}
         if session_factory is None:
             def session_factory(cookie):
                 background = self.policy.poll_interval * 0.6
@@ -368,14 +378,112 @@ class AccountRunner:
 
     def run(self) -> RunOutcome:
         buying_mode = self.mode in (MODE_BUY, MODE_VALIDATE, MODE_SALE)
+        outcome = None
         with keep_system_awake(buying_mode) as awake:
             self.timeline.mark(
                 "run_start", mode=self.mode, awake_guard=awake,
             )
             try:
-                return self._run_impl()
+                outcome = self._run_impl()
             finally:
                 self.timeline.mark("run_finish")
+                try:
+                    summary = self._build_battle_report(outcome)
+                    if outcome is not None and summary:
+                        outcome = replace(outcome, battle_report=summary)
+                except Exception:
+                    pass
+            return outcome
+
+    def _build_battle_report(self, outcome: RunOutcome) -> Optional[dict]:
+        """公共版轻量战报摘要：HTTP 请求统计 + 轮询漏斗/候补数量（不写遥测文件）。"""
+        if outcome is None:
+            return None
+        metrics = dict(self._request_metrics_snapshot or {})
+        stats = self._run_stats
+        session_requests = int(metrics.get("total", 0) or 0)
+        return {
+            "mode": self.mode,
+            "sale_at": (
+                format_china_time(self._sale_epoch) if self._sale_epoch is not None else None
+            ),
+            "poll": {
+                "rounds": int(stats.get("rounds", 0) or 0),
+                "queries": int(stats.get("queries", 0) or 0),
+                "rate_limited": int(stats.get("rate_limited", 0) or 0),
+                "auth_failures": int(stats.get("auth_failures", 0) or 0),
+                "other_errors": int(stats.get("other_errors", 0) or 0),
+                "challenges": 0,
+                "session": metrics,
+            },
+            "boundary_burst": {},
+            "precise_clock_records": 0,
+            "session_requests": session_requests,
+            "extra_probe_requests": 0,
+            "total_requests": session_requests,
+            "last_eligible": stats.get("last_eligible"),
+            "last_waitlist": stats.get("last_waitlist"),
+            "last_removed": stats.get("last_removed") or {},
+            "order": {"would_hit": False},
+            "risk_events": int(stats.get("risk_events", 0) or 0),
+            "outcome": outcome.kind,
+            "message": redact_text(getattr(outcome, "message", "") or ""),
+        }
+
+    # ---------------- 同行人防重护栏 ----------------
+
+    def _journey_fields(self, hit=None) -> dict:
+        hit = hit or {}
+        return {
+            "train_code": str(hit.get("train_code") or ""),
+            "travel_date": str(self.target.train_date or ""),
+            "depart_time": str(hit.get("start_time") or ""),
+            "arrive_time": str(hit.get("arrive_time") or ""),
+            "duration": str(hit.get("duration") or ""),
+        }
+
+    def _claim_passenger_conflict(self, hit):
+        guard = getattr(self, "conflict_guard", None)
+        if guard is None or self.mode not in (MODE_BUY, MODE_SALE):
+            return ("ok", "")
+        return guard.claim(self.account, self.target.passengers, self.target.train_date, hit)
+
+    def _settle_passenger_conflict(self, outcome) -> None:
+        guard = getattr(self, "conflict_guard", None)
+        if guard is None or self.mode not in (MODE_BUY, MODE_SALE):
+            return
+        if outcome is None:
+            guard.release(self.account)
+            return
+        if outcome.kind == OUTCOME_ORDERED:
+            if not guard.mark_ordered(self.account):
+                guard.remember_existing(
+                    self.account, self.target.passengers, self.target.train_date,
+                    state="ordered", train_code=str(getattr(outcome, "train_code", "") or ""),
+                )
+        elif outcome.kind == OUTCOME_UNCERTAIN:
+            if not guard.mark_unknown(self.account):
+                guard.remember_existing(
+                    self.account, self.target.passengers, self.target.train_date,
+                    state="unknown", train_code=str(getattr(outcome, "train_code", "") or ""),
+                )
+        else:
+            guard.release(self.account)
+
+    def _remember_recovered_conflict(self, outcome) -> None:
+        guard = getattr(self, "conflict_guard", None)
+        if guard is None or self.mode not in (MODE_BUY, MODE_SALE) or outcome is None:
+            return
+        if outcome.kind == OUTCOME_ORDERED:
+            guard.remember_existing(
+                self.account, self.target.passengers, self.target.train_date,
+                state="ordered", train_code=str(getattr(outcome, "train_code", "") or ""),
+            )
+        elif outcome.kind == OUTCOME_UNCERTAIN:
+            guard.remember_existing(
+                self.account, self.target.passengers, self.target.train_date,
+                state="unknown", train_code=str(getattr(outcome, "train_code", "") or ""),
+            )
 
     def _run_impl(self) -> RunOutcome:
         if self.mode in (MODE_BUY, MODE_VALIDATE, MODE_SALE) and not self.target.passengers:
@@ -402,7 +510,9 @@ class AccountRunner:
             if unresolved is not None:
                 self.timeline.mark("unresolved_order_found", run_id=unresolved.id)
                 self._emit_status("核对订单", "发现待核对记录 #%s" % unresolved.id)
-                return self._recover_unresolved(sess, unresolved)
+                recovered = self._recover_unresolved(sess, unresolved)
+                self._remember_recovered_conflict(recovered)
+                return recovered
             if self.mode == MODE_SALE:
                 prepared = self._prepare_sale(sess)
                 if prepared is not None:
@@ -414,10 +524,12 @@ class AccountRunner:
             if unresolved is not None:
                 self._mark_unknown(unresolved.id, "恢复核对时登录失效")
                 self.gate.mark_unknown(self.account)
-                return RunOutcome(
+                outcome = RunOutcome(
                     OUTCOME_UNCERTAIN, run_id=unresolved.id,
                     message="上次订单结果待核对，重新登录后再核对",
                 )
+                self._remember_recovered_conflict(outcome)
+                return outcome
             return RunOutcome(OUTCOME_AUTH, message=str(exc))
         except Exception as exc:
             self._log(logging.ERROR, "任务异常退出：%s: %s", exc.__class__.__name__, redact_text(exc))
@@ -425,14 +537,21 @@ class AccountRunner:
             if unresolved is not None:
                 self._mark_unknown(unresolved.id, "恢复核对失败: %s" % exc.__class__.__name__)
                 self.gate.mark_unknown(self.account)
-                return RunOutcome(
+                outcome = RunOutcome(
                     OUTCOME_UNCERTAIN, run_id=unresolved.id,
                     message="上次订单结果待核对（恢复核对请求失败）",
                 )
+                self._remember_recovered_conflict(outcome)
+                return outcome
             return RunOutcome(OUTCOME_ERROR, message=redact_text(exc))
         finally:
             self.gate.remove_pending_recovery(self._recovery_key)
             if sess is not None:
+                try:
+                    if hasattr(sess, "request_metrics"):
+                        self._request_metrics_snapshot = dict(sess.request_metrics())
+                except Exception:
+                    pass
                 try:
                     sess.close()
                 except Exception:
@@ -535,6 +654,7 @@ class AccountRunner:
             first_send_mono = None
             periodic_delay = False
             attempt += 1
+            self._run_stats["rounds"] = int(self._run_stats.get("rounds", 0) or 0) + 1
             delay = None
             if self.gate.enabled and self.gate.status in ("won", "unknown"):
                 break
@@ -560,6 +680,7 @@ class AccountRunner:
                     if not query_url:
                         query_url = discover_query_path(sess)
                         self._query_url = query_url
+                    self._run_stats["queries"] = int(self._run_stats.get("queries", 0) or 0) + 1
                     tickets, c_url = query(
                         sess, self.target.train_date, route.from_code, route.to_code, query_url
                     )
@@ -684,6 +805,16 @@ class AccountRunner:
                     )
                     if not waitlist_phase_ok:
                         waitlist_matches = []
+                    round_removed = dict(report.get("removed") or {})
+                    round_eligible = max(
+                        0, int(report.get("total", 0) or 0)
+                        - sum(int(v or 0) for v in round_removed.values()),
+                    )
+                    self._run_stats.update({
+                        "last_removed": round_removed,
+                        "last_eligible": round_eligible,
+                        "last_waitlist": len(waitlist_matches),
+                    })
                     waitlist_note = ""
                     if waitlist_matches:
                         waitlist_note = "，可候补 %d 个组合（需在12306手动提交）" % len(waitlist_matches)
@@ -815,31 +946,50 @@ class AccountRunner:
                             delay = self._poll_period()
                             periodic_delay = True
                         else:
-                            outcome = self._execute_order(sess, hit, seat, route=matched_route)
-                            if outcome.kind == OUTCOME_RETRYABLE:
+                            verdict, conflict_detail = self._claim_passenger_conflict(hit)
+                            if verdict == "blocked":
+                                self._emit_status("已停止", conflict_detail)
+                                self._log(logging.INFO, "%s", conflict_detail)
+                                return RunOutcome(
+                                    OUTCOME_STOPPED, message=conflict_detail,
+                                    **self._journey_fields(hit),
+                                )
+                            if verdict == "busy":
+                                self._log(logging.INFO, "%s", conflict_detail)
                                 delay = self._poll_period()
                                 periodic_delay = True
-                            elif outcome.kind == OUTCOME_ORDERED:
-                                if self.gate.enabled:
-                                    self.stop_event.set()
-                                return outcome
-                            elif outcome.kind == OUTCOME_VALIDATED:
-                                if self.gate.enabled:
-                                    self.stop_event.set()
-                                return outcome
-                            elif outcome.kind == OUTCOME_STOPPED:
-                                return outcome
-                            elif outcome.kind == OUTCOME_AUTH:
-                                return outcome
                             else:
-                                if self.gate.enabled:
-                                    self.stop_event.set()
-                                return outcome
+                                outcome = None
+                                try:
+                                    outcome = self._execute_order(sess, hit, seat, route=matched_route)
+                                finally:
+                                    self._settle_passenger_conflict(outcome)
+                                if outcome.kind == OUTCOME_RETRYABLE:
+                                    delay = self._poll_period()
+                                    periodic_delay = True
+                                elif outcome.kind == OUTCOME_ORDERED:
+                                    if self.gate.enabled:
+                                        self.stop_event.set()
+                                    return outcome
+                                elif outcome.kind == OUTCOME_VALIDATED:
+                                    if self.gate.enabled:
+                                        self.stop_event.set()
+                                    return outcome
+                                elif outcome.kind == OUTCOME_STOPPED:
+                                    return outcome
+                                elif outcome.kind == OUTCOME_AUTH:
+                                    return outcome
+                                else:
+                                    if self.gate.enabled:
+                                        self.stop_event.set()
+                                    return outcome
             except AuthExpired as exc:
+                self._run_stats["auth_failures"] = int(self._run_stats.get("auth_failures", 0) or 0) + 1
                 self._log(logging.ERROR, "登录态失效：%s；任务已停止，请重新登录", redact_text(exc))
                 return RunOutcome(OUTCOME_AUTH, message=str(exc))
             except EndpointUnavailable as exc:
                 failures += 1
+                self._run_stats["other_errors"] = int(self._run_stats.get("other_errors", 0) or 0) + 1
                 query_url = None
                 self._query_url = None
                 delay = self._backoff_delay(failures)
@@ -847,6 +997,8 @@ class AccountRunner:
             except RateLimited as exc:
                 rate_limit_streak += 1
                 failures += 1
+                self._run_stats["rate_limited"] = int(self._run_stats.get("rate_limited", 0) or 0) + 1
+                self._run_stats["risk_events"] = int(self._run_stats.get("risk_events", 0) or 0) + 1
                 if rate_limit_streak >= 3:
                     query_url = None
                     self._query_url = None
@@ -858,17 +1010,21 @@ class AccountRunner:
                 )
             except (TransientNetworkError, ProtocolChanged) as exc:
                 failures += 1
+                self._run_stats["other_errors"] = int(self._run_stats.get("other_errors", 0) or 0) + 1
                 if isinstance(exc, ProtocolChanged):
                     query_url = None
                     self._query_url = None
+                    self._run_stats["risk_events"] = int(self._run_stats.get("risk_events", 0) or 0) + 1
                 delay = self._backoff_delay(failures)
                 self._log(logging.WARNING, "查询暂时失败：%s；退避 %.1f 秒", redact_text(exc), delay)
             except BusinessRejected as exc:
                 failures += 1
+                self._run_stats["other_errors"] = int(self._run_stats.get("other_errors", 0) or 0) + 1
                 delay = self._backoff_delay(failures)
                 self._log(logging.WARNING, "查询业务失败：%s", redact_text(exc))
             except TicketError as exc:
                 failures += 1
+                self._run_stats["other_errors"] = int(self._run_stats.get("other_errors", 0) or 0) + 1
                 delay = self._backoff_delay(failures)
                 self._log(logging.WARNING, "本轮查询失败：%s", redact_text(exc))
 
@@ -1436,7 +1592,7 @@ class AccountRunner:
                     elapsed_ms=(time.monotonic() - stage_started) * 1000.0,
                 )
                 return self._reconcile_inline(
-                    sess, run_id, baseline, str(exc), route=effective_route
+                    sess, run_id, baseline, str(exc), route=effective_route, hit=hit
                 )
 
             self.timeline.mark(
@@ -1469,7 +1625,7 @@ class AccountRunner:
                     elapsed_ms=(time.monotonic() - wait_started) * 1000.0,
                 )
                 return self._reconcile_inline(
-                    sess, run_id, baseline, str(exc), route=effective_route
+                    sess, run_id, baseline, str(exc), route=effective_route, hit=hit
                 )
             except Exception as exc:
                 self.gate.mark_unknown(self.account)
@@ -1483,7 +1639,7 @@ class AccountRunner:
                     elapsed_ms=(time.monotonic() - wait_started) * 1000.0,
                 )
                 return self._reconcile_inline(
-                    sess, run_id, baseline, str(exc), route=effective_route
+                    sess, run_id, baseline, str(exc), route=effective_route, hit=hit
                 )
 
             ids = (str(oid),)
@@ -1502,7 +1658,10 @@ class AccountRunner:
                 "order_wait_result", result="ordered",
                 elapsed_ms=(time.monotonic() - wait_started) * 1000.0,
             )
-            return RunOutcome(OUTCOME_ORDERED, order_ids=ids, run_id=run_id)
+            return RunOutcome(
+                OUTCOME_ORDERED, order_ids=ids, run_id=run_id,
+                **self._journey_fields(hit),
+            )
         finally:
             if critical_held:
                 self.critical.exit()
@@ -1521,9 +1680,10 @@ class AccountRunner:
 
     def _reconcile_inline(
         self, sess, run_id: int, baseline: Optional[set[str]],
-        reason: str, route: Optional[RouteOption] = None,
+        reason: str, route: Optional[RouteOption] = None, hit: Optional[dict] = None,
     ) -> RunOutcome:
         self._emit_status("核对订单", "查询未完成订单，确认是否已生成订单")
+        journey = self._journey_fields(hit)
         if baseline is None:
             self._log(
                 logging.ERROR,
@@ -1532,6 +1692,7 @@ class AccountRunner:
             return RunOutcome(
                 OUTCOME_UNCERTAIN, run_id=run_id,
                 message="下单结果待核对（缺少未完成订单基线）",
+                **journey,
             )
         try:
             current = query_unfinished_ids(sess)
@@ -1544,6 +1705,7 @@ class AccountRunner:
             return RunOutcome(
                 OUTCOME_UNCERTAIN, run_id=run_id,
                 message="下单结果待核对（自动核对请求失败）",
+                **journey,
             )
         new_ids = sorted(current - set(baseline))
         if new_ids:
@@ -1553,6 +1715,7 @@ class AccountRunner:
             return RunOutcome(
                 OUTCOME_ORDERED, order_ids=tuple(new_ids), run_id=run_id,
                 reconciled=True, message="从未完成订单核对到订单",
+                **journey,
             )
         self._log(
             logging.ERROR,
@@ -1562,6 +1725,7 @@ class AccountRunner:
         return RunOutcome(
             OUTCOME_UNCERTAIN, run_id=run_id,
             message="下单结果仍不明确，请在12306核对后人工解除",
+            **journey,
         )
 
     def _notify_order_success(
@@ -1635,6 +1799,8 @@ class Competition:
         self.on_result = on_result
         self.on_status = on_status
         self.session_factory = session_factory
+        # 跨行程组的同行人防重闸门；由 TaskCoordinator 注入并共享，单独使用 Competition 时为 None。
+        self.conflict_guard = None
         self.stop_event = threading.Event()
         self.local_gate = CommitGate(self.stop_on_success)
         self.gate = (
@@ -1676,6 +1842,7 @@ class Competition:
                 self.critical, stop_control,
                 session_factory=self.session_factory,
                 on_status=self._handle_status,
+                conflict_guard=self.conflict_guard,
             )
             outcome = runner.run()
         except Exception as exc:
@@ -1832,6 +1999,7 @@ class TaskCoordinator:
         self._results_lock = threading.Lock()
         self._completed = threading.Event()
         self._started = False
+        self.conflict_guard = PassengerConflictGuard()
         self._competitions = [
             Competition(
                 group, policy, notifier, journal,
@@ -1843,6 +2011,8 @@ class TaskCoordinator:
             )
             for group in self.job_groups
         ]
+        for competition in self._competitions:
+            competition.conflict_guard = self.conflict_guard
 
     @property
     def target_count(self) -> int:

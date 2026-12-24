@@ -8,23 +8,57 @@ from query import (
 from session import RailSession
 
 
-def run_readonly_check(target, cookie, *, time_mode="exact"):
+class ReadonlyCheckCancelled(Exception):
+    """只读查询体检被取消（超时/用户停止）；调用方应静默丢弃，不当作失败。"""
+
+
+def run_readonly_check(target, cookie, *, time_mode="exact", progress=None, cancel_event=None):
     """按 target 的站对/席别/时间窗实际查询一次；只读，不进入下单链路。"""
+
+    def beat(text):
+        if progress is not None:
+            try:
+                progress(text)
+            except Exception:
+                pass
+
+    def cancelled():
+        return cancel_event is not None and cancel_event.is_set()
+
     sess = None
     try:
+        if cancelled():
+            raise ReadonlyCheckCancelled("已取消只读查询体检")
+        beat("正在初始化 12306 查询会话 …")
         sess = RailSession(cookie, background_interval=3.0, transaction_interval=0.5)
         sess.bootstrap()
+        if cancelled():
+            raise ReadonlyCheckCancelled("已取消只读查询体检")
+        beat("正在获取余票查询路径 …")
         query_url = discover_query_path(sess)
-        collector = RouteTicketCollector(target.route_options())
+        if cancelled():
+            raise ReadonlyCheckCancelled("已取消只读查询体检")
+        route_options = target.route_options()
+        collector = RouteTicketCollector(route_options)
+        total_routes = len(route_options)
         while True:
             pending = collector.pending_routes()
             if not pending:
                 break
             route = pending[0]
+            if cancelled():
+                raise ReadonlyCheckCancelled("已取消只读查询体检")
+            beat("正在查询站对 %d/%d：%s …" % (
+                min(total_routes, len(collector.queried_routes) + 1),
+                total_routes, route.label,
+            ))
             tickets, _ = query(
                 sess, target.train_date, route.from_code, route.to_code, query_url
             )
             collector.add(route, tickets)
+            if cancelled():
+                raise ReadonlyCheckCancelled("已取消只读查询体检")
+        beat("正在整理候选结果 …")
         allowed_tickets = collector.tickets()
         found, waitlist_found, report = candidate_and_waitlist_report(
             allowed_tickets, target.trains, target.seats,

@@ -1,0 +1,129 @@
+# -*- coding: utf-8 -*-
+"""桌面端单实例锁：防止双击启动多个抢票进程；重复启动时唤起已有窗口后退出。
+
+Windows 使用命名互斥体（同一用户会话 Local\\ 命名空间）；非 Windows 退化为
+临时目录文件锁（msvcrt / fcntl）。锁获取失败时采用 fail-open，避免因为
+系统 API 异常导致工具无法启动。
+"""
+from __future__ import annotations
+
+import ctypes
+import os
+import sys
+import tempfile
+from typing import Optional
+
+DEFAULT_MUTEX_NAME = "Local\\12306TicketAssistant.Desktop.SingleInstance"
+WINDOW_TITLE = "12306 选票助手"
+ERROR_ALREADY_EXISTS = 183
+SW_RESTORE = 9
+
+
+class SingleInstanceLock:
+    """持有进程级单实例锁；release() 幂等。"""
+
+    def __init__(self, name: str = DEFAULT_MUTEX_NAME):
+        self.name = str(name)
+        self._handle = None
+        self._file = None
+        self.acquired = False
+        self.last_error = ""
+
+    def acquire(self) -> bool:
+        if self.acquired:
+            return True
+        if sys.platform.startswith("win"):
+            return self._acquire_windows()
+        return self._acquire_file()
+
+    def _acquire_windows(self) -> bool:
+        try:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.CreateMutexW.argtypes = [
+                ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p,
+            ]
+            kernel32.CreateMutexW.restype = ctypes.c_void_p
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            kernel32.CloseHandle.restype = ctypes.c_bool
+            handle = kernel32.CreateMutexW(None, False, self.name)
+        except Exception as exc:  # pragma: no cover - 仅极端系统环境
+            self.last_error = "CreateMutexW failed: %r" % (exc,)
+            return True  # fail-open：锁 API 不可用不应阻止正常使用
+        if not handle:
+            self.last_error = "CreateMutexW returned NULL (err=%s)" % ctypes.get_last_error()
+            return True
+        if ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
+            try:
+                kernel32.CloseHandle(handle)
+            except Exception:
+                pass
+            return False
+        self._handle = handle
+        self.acquired = True
+        return True
+
+    def _acquire_file(self) -> bool:  # pragma: no cover - 非 Windows 兜底
+        handle = None
+        try:
+            path = os.path.join(tempfile.gettempdir(), "ticket12306_desktop.lock")
+            handle = open(path, "a+b")
+            handle.seek(0)
+            try:
+                import msvcrt
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            except ImportError:
+                import fcntl
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except Exception as exc:
+            self.last_error = str(exc)
+            if handle is not None:
+                try:
+                    handle.close()
+                except Exception:
+                    pass
+            return False
+        self._file = handle
+        self.acquired = True
+        return True
+
+    def release(self) -> None:
+        handle = self._handle
+        self._handle = None
+        if handle is not None:
+            try:
+                kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+                kernel32.CloseHandle.restype = ctypes.c_bool
+                kernel32.CloseHandle(handle)
+            except Exception:
+                pass
+        file_handle = self._file
+        self._file = None
+        if file_handle is not None:
+            try:
+                file_handle.close()
+            except Exception:
+                pass
+        self.acquired = False
+
+
+def activate_existing_window(title: str = WINDOW_TITLE) -> bool:
+    """尝试找回并前置已有主窗口；失败返回 False（不抛异常）。"""
+    if not sys.platform.startswith("win"):
+        return False
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.FindWindowW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p]
+        user32.FindWindowW.restype = ctypes.c_void_p
+        hwnd = user32.FindWindowW(None, title)
+        if not hwnd:
+            return False
+        user32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        user32.ShowWindow.restype = ctypes.c_bool
+        user32.ShowWindow(hwnd, SW_RESTORE)
+        user32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+        user32.SetForegroundWindow.restype = ctypes.c_bool
+        user32.SetForegroundWindow(hwnd)
+        return True
+    except Exception:
+        return False

@@ -248,6 +248,14 @@ class RunOutcome:
     observed_hits: int = 0
     observed_train: str = ""
     observed_seat: str = ""
+    # 实际命中/下单车次的行程时段摘要（用于同行人重复购票联动停止；可为空）。
+    train_code: str = ""
+    travel_date: str = ""
+    depart_time: str = ""
+    arrive_time: str = ""
+    duration: str = ""
+    # 本轮战报摘要（公共版为轻量 HTTP/漏斗统计；无统计时为 None）。
+    battle_report: Optional[dict] = field(default=None, repr=False)
 
     @property
     def order_id(self) -> str:

@@ -158,6 +158,12 @@ class RailSession:
         self._last_call = 0.0
         self.last_send_monotonic = 0.0
         self._pace_lock = threading.Lock()
+        self._stats_lock = threading.Lock()
+        self._request_stats = {
+            "total": 0, "errors": 0, "status_200": 0, "status_401": 0,
+            "status_403": 0, "status_429": 0, "status_5xx": 0,
+            "status_other": 0, "_rtt_ms": [],
+        }
         if cookie_str:
             self.set_cookies(cookie_str)
 
@@ -209,15 +215,56 @@ class RailSession:
     def _request(self, method: str, url: str, *, priority: str, **kwargs):
         self.throttle(priority)
         kwargs.setdefault("timeout", 12)
+        started_mono = time.monotonic()
+        with self._stats_lock:
+            self._request_stats["total"] += 1
         try:
-            return self.http.request(method, url, **kwargs)
+            resp = self.http.request(method, url, **kwargs)
         except requests.RequestException as exc:
+            with self._stats_lock:
+                self._request_stats["errors"] += 1
             # 只保留异常类型和脱敏后的简短信息，避免把带凭据的 URL 写入日志。
             detail = redact_text(str(exc))
             raise TransientNetworkError(
                 "%s %s 失败（%s）: %s"
                 % (method, redact_text(url.split("?")[0]), exc.__class__.__name__, detail)
             ) from exc
+        status = int(getattr(resp, "status_code", 0) or 0)
+        with self._stats_lock:
+            if status in (200, 401, 403, 429):
+                key = "status_%d" % status
+            elif status >= 500:
+                key = "status_5xx"
+            else:
+                key = "status_other"
+            self._request_stats[key] += 1
+            self._request_stats["_rtt_ms"].append(
+                max(0.0, (time.monotonic() - started_mono) * 1000.0)
+            )
+        return resp
+
+    def request_metrics(self) -> dict:
+        """返回本会话累计请求指标快照（不含 URL、Cookie 或响应内容）。"""
+        with self._stats_lock:
+            out = {k: int(v) for k, v in self._request_stats.items() if not k.startswith("_")}
+            samples = sorted(float(v) for v in self._request_stats["_rtt_ms"])
+        if samples:
+            def _pct(p):
+                idx = min(len(samples) - 1, max(0, int(round((len(samples) - 1) * p))))
+                return round(samples[idx], 2)
+            out.update({
+                "rtt_samples": len(samples),
+                "rtt_avg_ms": round(sum(samples) / len(samples), 2),
+                "rtt_p50_ms": _pct(0.50),
+                "rtt_p95_ms": _pct(0.95),
+                "rtt_max_ms": round(samples[-1], 2),
+            })
+        else:
+            out.update({
+                "rtt_samples": 0, "rtt_avg_ms": None,
+                "rtt_p50_ms": None, "rtt_p95_ms": None, "rtt_max_ms": None,
+            })
+        return out
 
     def get(self, url, **kwargs):
         priority = kwargs.pop("priority", PRIORITY_BACKGROUND)

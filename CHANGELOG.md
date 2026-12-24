@@ -1,5 +1,16 @@
 # 更新日志
 
+## v1.4.0 - 2026-12-24
+
+- 同步个人版近期功能到公开版（公开版架构适配版）：
+  - **单实例锁**（`single_instance.py`）：`main()` 用 Windows 命名互斥体防双开，已有实例只唤起窗口后退出。
+  - **同行人防重复购票护栏**（`passenger_guard.py` + engine/UI 接线）：启动前同一乘车人同一天时间窗重叠/共享车次时弹「同行人购票冲突提醒」，可取消或继续；运行期跨任务闸门（committed/unknown 阻断、committing 暂缓、重试释放、跨午夜识别）；成功下单或待核对后联动停止其他冲突任务并改写结果说明；`RunOutcome` 增加行程时段字段与 `battle_report` 字段。
+  - **本轮战报 + 一键放宽**：公开版没有个人版的本地遥测文件，改为在 `AccountRunner` 轻量收集 HTTP 请求统计（`RailSession.request_metrics`：HTTP 200/401/403/429/5xx、网络错误、平均/P95 RTT）与轮询漏斗/候补数量，`run()` 附到 `RunOutcome.battle_report`；`battle_report.py` 生成大白话诊断（含 T3647 样式「首波无一等座直接库存，只返回候补；不是程序故障」），结论卡升级为「本轮战报」，可重试时显示「继续蹲守 / 放宽条件重查 / 打开官方候补页」三个按钮。公开版没有只读观测模式，战报只覆盖现有抢票/开售/监控模式。
+  - **Watchdog 2.0**（`background_tasks.py`）：预览、只读体检、登录检查改用后台任务登记（每种并发上限 1，取消关闭会话、线程真正退出才释放名额）；预览/体检按站对数计算初始预算，每收到阶段进度续期 30 秒无进展超时；`ticket_core.candidate_checkup.run_readonly_check` 增加 `progress` / `cancel_event` / `ReadonlyCheckCancelled`，体检弹窗实时显示进度；超时/停止会请求关闭会话并保留占位至旧线程收尾。公开版没有登录保活，故无该项。
+  - **场景方案库 + 托盘 / 预约启动**（`scenario_store.py`、`scenario_dialog.py`、`tray_support.py`）：行程卡片「方案库」保存/载入/删除命名方案（回家/返校/假期）；存本机 `cache/scenarios.json`（可用 `TICKET12306_SCENARIO_FILE` 覆盖），支持开售日期（留空按预售期推算）、开售时间、提前分钟、预约启动与只读监控；预约到点自动载入并在登录/联系人就绪后 `start(MODE_SALE)`（只读选项在公开版映射为 `MODE_WATCH`）；关闭窗口隐藏到系统托盘继续运行/计时，托盘菜单可显示主窗口或退出；托盘不可用自动回退普通关闭。`requirements.txt` 增加 `pystray>=0.19.5,<1`、`Pillow>=9,<13`。
+  - 方案库「开售时间」使用 `TimePicker` 小时/分钟只读下拉框，点击选择无需手输。
+- 新增测试：`tests/test_passenger_guard.py`（22）、`tests/test_duplicate_guard_ui.py`（10）、`tests/test_battle_report.py`（7）、`tests/test_watchdog2.py`（12）、`tests/test_scenario_tray.py`（8）；公开版全量 **281 项通过**（原 222 + 59）。
+
 ## v1.3.19 - 2026-12-24
 
 - 公开版同步个人版界面稳定性修复：
