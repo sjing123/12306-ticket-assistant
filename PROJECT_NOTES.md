@@ -166,3 +166,8 @@ python -m PyInstaller --noconfirm --clean --distpath "$root\dist_onedir_new" --w
 - 现象：用户打开个人版后再双击公开版无窗口出现。原因：v1.4.0 把个人版 `single_instance.py` 原样复制到公开版，两个版本使用同一互斥体 `Local\12306TicketAssistant.Desktop.SingleInstance` 与同一窗口标题「12306 选票助手」；公开版 `main()` 拿锁失败后 `activate_existing_window()` 唤起个人版窗口即退出。这是 bug，不是"设计只允许开一个版本"。
 - 修复：公开版 `single_instance.py` 的 `DEFAULT_MUTEX_NAME` 改为 `Local\12306TicketAssistant.Public.Desktop.SingleInstance`、`WINDOW_TITLE` 改为 `12306 选票助手（公开版）`；公开版 `App.title` 同步；公开版托盘 `SystemTray` 传 `title="12306 选票助手（公开版）", name="ticket12306_public"`。个人版保持原互斥体/标题/托盘名不变，以保证旧个人版进程在过渡期仍能被识别为本版本已有实例。这样两版本各自单实例、可并行；重复打开公开版会找到带"公开版"标题的窗口。
 - 测试：`tests/test_duplicate_guard_ui.py::SingleInstanceLockTest.test_default_instance_identity_is_public_specific` 断言公开版互斥体名与 legacy 名不同且标题含"公开版"；该模块 11 项通过；全量见 work/public_sync_features_tests_20261224.log。
+
+## v1.4.2 关闭窗口改为弹窗询问（不默认驻留）（2026-12-24）
+
+- 同步个人版 v1.36.2：新增 `close_confirm.py`；公开版 `app.py` 导为 `ask_close_action`，拆出 `_ensure_tray()`（公开版托盘 title/name 仍为「12306 选票助手（公开版）」/`ticket12306_public`），`_hide_to_tray()` 复用；`_on_close()` 非显式退出先 `ask_close_action(self, tray_available=tray is not None)`：cancel→返回保持窗口；tray→隐藏到托盘；exit→继续原有退出确认流程（运行中/临界区/检查中行为不变）。托盘右键退出显式绕过弹窗。
+- 测试：`tests/test_scenario_tray.py` 同步个人版新增/调整（patch ask_close_action；三按钮对话框；托盘不可用回退）；模块 10 项通过；VERSION 1.4.2。

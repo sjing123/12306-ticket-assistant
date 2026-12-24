@@ -232,7 +232,10 @@ class ScenarioAppTest(unittest.TestCase):
             fake_tray = FakeTray()
             app._tray = fake_tray
             app._shutdown = MagicMock()
-            app._on_close()  # 普通关闭 → 隐藏到托盘，不退出
+            with patch.object(app_module, "ask_close_action", return_value="tray") as ask:
+                app._on_close()  # 普通关闭 → 先弹询问，选择保留到托盘
+            ask.assert_called_once()
+            self.assertTrue(ask.call_args.kwargs.get("tray_available"))
             self.assertEqual(app.state(), "withdrawn")
             app._shutdown.assert_not_called()
             self.assertTrue(app._tray_hint_shown)
@@ -243,6 +246,62 @@ class ScenarioAppTest(unittest.TestCase):
             app._shutdown.assert_called_once()
         finally:
             _cleanup(app)
+
+    def test_close_cancel_keeps_window_open_and_exit_shuts_down(self):
+        import app as app_module
+
+        class FakeTray:
+            def notify(self, *args, **kwargs):
+                return True
+
+            def stop(self):
+                pass
+
+        app = app_module.App()
+        try:
+            app._tray = FakeTray()
+            app._shutdown = MagicMock()
+            with patch.object(app_module, "ask_close_action", return_value="cancel"):
+                app._on_close()
+            self.assertEqual(app.state(), "normal")
+            app._shutdown.assert_not_called()
+            with patch.object(app_module, "ask_close_action", return_value="exit"):
+                app._on_close()
+            app._shutdown.assert_called_once()
+        finally:
+            _cleanup(app)
+
+    def test_close_confirm_dialog_offers_three_choices(self):
+        from close_confirm import CloseConfirmDialog
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            dialog = CloseConfirmDialog(root, tray_available=True)
+            try:
+                dialog.update_idletasks()
+                self.assertEqual(list(dialog.action_buttons.keys()), ["tray", "exit", "cancel"])
+                self.assertEqual(dialog.action_buttons["tray"].cget("text"), "保留到托盘")
+                self.assertEqual(dialog.action_buttons["exit"].cget("text"), "退出程序")
+                self.assertEqual(dialog.action_buttons["cancel"].cget("text"), "取消")
+                dialog.action_buttons["tray"].invoke()
+                self.assertEqual(dialog.result, "tray")
+            finally:
+                try:
+                    dialog.destroy()
+                except Exception:
+                    pass
+            dialog2 = CloseConfirmDialog(root, tray_available=False)
+            try:
+                self.assertEqual(set(dialog2.action_buttons.keys()), {"exit", "cancel"})
+                dialog2.action_buttons["cancel"].invoke()
+                self.assertEqual(dialog2.result, "cancel")
+            finally:
+                try:
+                    dialog2.destroy()
+                except Exception:
+                    pass
+        finally:
+            root.destroy()
 
     def test_tray_unavailable_falls_back_to_normal_close(self):
         import app as app_module
@@ -258,8 +317,11 @@ class ScenarioAppTest(unittest.TestCase):
         try:
             app._tray = None
             app._shutdown = MagicMock()
-            with patch.object(app_module, "SystemTray", NoTray):
+            with patch.object(app_module, "SystemTray", NoTray), \
+                    patch.object(app_module, "ask_close_action", return_value="exit") as ask:
                 app._on_close()
+            ask.assert_called_once()
+            self.assertFalse(ask.call_args.kwargs.get("tray_available"))
             app._shutdown.assert_called_once()
             self.assertEqual(app.state(), "normal")
             logged = [line for line in app._log_buffer]  # noqa: F841 仅确认字段存在

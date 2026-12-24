@@ -36,6 +36,7 @@ from background_tasks import (
     BackgroundTaskRegistry, HEARTBEAT_GRACE_MS, account_budget_ms, route_budget_ms,
 )
 from battle_report import build_battle_report, suggest_relaxations
+from close_confirm import ask_close_action
 from passenger_guard import find_startup_conflicts, find_conflicting_jobs
 from scenario_store import (
     load_scenarios, make_scenario, save_scenarios, scenario_sale_datetime, scenario_sale_key,
@@ -3232,7 +3233,8 @@ class App(tk.Tk):
 
     # ---------------- 系统托盘 ----------------
 
-    def _hide_to_tray(self) -> bool:
+    def _ensure_tray(self):
+        """确保系统托盘图标已创建；不可用时返回 None（不弹窗、不抛异常）。"""
         tray = self.__dict__.get("_tray")
         if tray is None:
             try:
@@ -3243,11 +3245,17 @@ class App(tk.Tk):
                     name="ticket12306_public",
                 )
             except Exception:
-                return False
+                return None
             if not tray.start():
                 self.log("系统托盘不可用（pystray/Pillow 未安装或初始化失败）；关闭窗口将直接退出")
-                return False
+                return None
             self._tray = tray
+        return tray
+
+    def _hide_to_tray(self) -> bool:
+        tray = self._ensure_tray()
+        if tray is None:
+            return False
         try:
             self.withdraw()
         except tk.TclError:
@@ -4454,8 +4462,18 @@ class App(tk.Tk):
         exiting = bool(self.__dict__.get("_tray_exit_requested", False)) or bool(
             self.__dict__.get("_force_exit", False)
         )
-        if not exiting and self._hide_to_tray():
-            return
+        if not exiting:
+            # 用户点窗口关闭时不要默认驻留：每次询问「保留到托盘 / 退出程序 / 取消」。
+            tray = self._ensure_tray()
+            action = ask_close_action(self, tray_available=tray is not None)
+            if action == "cancel":
+                return
+            if action == "tray":
+                if tray is not None and self._hide_to_tray():
+                    return
+                messagebox.showwarning("系统托盘不可用", "无法隐藏到托盘，窗口保持打开。", parent=self)
+                return
+            # action == "exit"：继续原有退出确认/关闭流程
         self._tray_exit_requested = False
         if self._competition is not None and self._competition.is_alive():
             if self._competition.in_critical_section():
