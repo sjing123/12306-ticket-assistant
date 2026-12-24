@@ -596,7 +596,7 @@ class TimeRangePicker(ttk.Frame):
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("12306 选票助手")
+        self.title("12306 选票助手（公开版）")
         screen_w = self.winfo_screenwidth()
         screen_h = self.winfo_screenheight()
         win_w = min(1220, max(980, screen_w - 80))
@@ -3239,6 +3239,8 @@ class App(tk.Tk):
                 tray = SystemTray(
                     on_show=lambda: self.events.put(("tray_action", "show")),
                     on_exit=lambda: self.events.put(("tray_action", "exit")),
+                    title="12306 选票助手（公开版）",
+                    name="ticket12306_public",
                 )
             except Exception:
                 return False

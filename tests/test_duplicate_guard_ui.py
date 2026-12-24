@@ -62,6 +62,18 @@ def _job(account, trains=("G1",), seats=("一等座",), passengers=("张三",),
 
 @unittest.skipUnless(sys.platform.startswith("win"), "Windows named mutex")
 class SingleInstanceLockTest(unittest.TestCase):
+    def test_default_instance_identity_is_public_specific(self):
+        from single_instance import DEFAULT_MUTEX_NAME, WINDOW_TITLE
+        # 个人版使用 legacy 名称 Local\12306TicketAssistant.Desktop.SingleInstance；
+        # 公开版必须使用独立互斥体名和带“公开版”的窗口标题，两者才能同时运行。
+        self.assertEqual(
+            DEFAULT_MUTEX_NAME, "Local\\12306TicketAssistant.Public.Desktop.SingleInstance",
+        )
+        self.assertNotEqual(
+            DEFAULT_MUTEX_NAME, "Local\\12306TicketAssistant.Desktop.SingleInstance",
+        )
+        self.assertIn("公开版", WINDOW_TITLE)
+
     def test_second_lock_same_name_is_denied_until_release(self):
         name = "Local\\Ticket12306Test-" + uuid.uuid4().hex
         first = SingleInstanceLock(name)

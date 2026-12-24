@@ -13,8 +13,10 @@ import sys
 import tempfile
 from typing import Optional
 
-DEFAULT_MUTEX_NAME = "Local\\12306TicketAssistant.Desktop.SingleInstance"
-WINDOW_TITLE = "12306 选票助手"
+# 公开版使用独立的互斥体名与窗口标题：个人版（12306 选票助手）与公开版可以同时运行，
+# 各自只阻止本版本被重复打开，不会互相抢锁或把对方的窗口唤到前台。
+DEFAULT_MUTEX_NAME = "Local\\12306TicketAssistant.Public.Desktop.SingleInstance"
+WINDOW_TITLE = "12306 选票助手（公开版）"
 ERROR_ALREADY_EXISTS = 183
 SW_RESTORE = 9
 
