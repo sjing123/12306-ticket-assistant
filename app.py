@@ -2985,19 +2985,32 @@ class App(tk.Tk):
             messagebox.showerror("查询失败", error, parent=self)
             return
         if not candidates:
-            presale_count = len((report or {}).get("presale") or [])
+            presale_items = list((report or {}).get("presale") or [])
+            presale_count = len(presale_items)
             if waitlist_items:
                 self.state_var.set(
-                    "当前无可直接购买车票；发现 %d 个官方候补候选，请在 12306 手动提交"
-                    % len(waitlist_items)
+                    "当前无可直接购买车票；发现 %d 个官方候补候选%s，请选择可预选项"
+                    % (len(waitlist_items), ("、%d 趟未起售" % presale_count) if presale_count else "")
                 )
             elif presale_count:
                 self.state_var.set(
-                    "当前无可直接购买车票；发现 %d 趟尚未起售，请查看起售时间" % presale_count
+                    "当前无可直接购买车票；发现 %d 趟尚未起售，请在候选窗口选择并应用" % presale_count
                 )
             else:
                 self.state_var.set("当前筛选条件下没有匹配车次，请查看筛选诊断")
             detail = self._preview_empty_detail(target, report)
+            if waitlist_items or presale_items:
+                self.log(
+                    "可选票查询无直接可购车次，转为统一候选选择：候补 %d 个，未起售 %d 趟；%s"
+                    % (len(waitlist_items), presale_count, detail.replace("\n", " | "))
+                )
+                if self._preview_dialog is not None:
+                    self._preview_dialog.destroy()
+                self._preview_dialog = PreviewDialog(
+                    self, [], target, waitlist_items=waitlist_items,
+                    presale_items=presale_items,
+                )
+                return
             self.log("可选票查询没有匹配车次：" + detail.replace("\n", " | "))
             messagebox.showinfo(
                 "当前筛选条件下没有匹配车次",
@@ -3011,31 +3024,75 @@ class App(tk.Tk):
         self.state_var.set(state_text)
         if self._preview_dialog is not None:
             self._preview_dialog.destroy()
-        self._preview_dialog = PreviewDialog(self, candidates, target, waitlist_items=waitlist_items)
+        self._preview_dialog = PreviewDialog(
+            self, candidates, target, waitlist_items=waitlist_items,
+            presale_items=(report or {}).get("presale") or [],
+        )
 
     def apply_candidate(self, ticket: dict, seat: str):
-        code = str(ticket.get("train_code") or "").upper()
-        if not code:
+        self.apply_candidates([(ticket, seat, "可购", "")])
+
+    def apply_candidates(self, items):
+        """应用一个或多个候选组合（可购/候补/未起售）到当前行程预选。"""
+        selected = []
+        for item in items or ():
+            try:
+                ticket, seat = item[0], item[1]
+                kind = item[2] if len(item) > 2 else "可购"
+                sale_time = item[3] if len(item) > 3 else ""
+            except Exception:
+                continue
+            code = str((ticket or {}).get("train_code") or "").upper()
+            if not code or not seat:
+                continue
+            selected.append((ticket, str(seat), str(kind or ""), str(sale_time or "")))
+        if not selected:
             return
-        self.trains_var.set(code)
-        excluded = [item for item in _split_train_codes(self.exclude_var.get()) if item != code]
+        codes = list(dict.fromkeys(code for code, _seat, _kind, _t in [
+            (str(t.get("train_code") or "").upper(), s, k, st) for t, s, k, st in selected
+        ] if code))
+        self.trains_var.set(",".join(codes))
+        excluded = [
+            item for item in _split_train_codes(self.exclude_var.get())
+            if item.upper() not in set(codes)
+        ]
         self.exclude_var.set(",".join(excluded))
-        if seat in SEAT_CHOICES:
-            self.selected_seats = [seat] + [s for s in self.selected_seats if s != seat]
-        type_code = train_type_key(code)
-        if type_code in self.train_type_vars:
-            self.train_type_vars[type_code].set(True)
+        seats = []
+        for _ticket, seat, _kind, _sale in selected:
+            if seat in SEAT_CHOICES and seat not in seats:
+                seats.append(seat)
+        if seats:
+            self.selected_seats = seats + [s for s in self.selected_seats if s not in seats]
+        for code in codes:
+            type_code = train_type_key(code)
+            if type_code in self.train_type_vars:
+                self.train_type_vars[type_code].set(True)
+        presale_times = [st for _t, _s, kind, st in selected if kind == "未起售" and st]
+        if presale_times:
+            sale_time = min(presale_times)
+            self.sale_cfg["sale_date"] = self.date_var.get().strip()
+            self.sale_cfg["sale_time"] = sale_time
         self._render_seat_list()
         self._save_preferences()
-        route_label = str(ticket.get("_route_label") or "").strip()
-        route_note = (" · " + route_label) if route_label else ""
-        self.state_var.set(
-            "已应用所选票：%s %s%s（优先车次与席别已更新）" % (code, seat, route_note)
+        routes = []
+        for ticket, _seat, _kind, _sale in selected:
+            label = str(ticket.get("_route_label") or "").strip()
+            if label and label not in routes:
+                routes.append(label)
+        route_note = (" · " + "、".join(routes)) if routes else ""
+        summary = "、".join("%s %s" % (
+            str(t.get("train_code") or "").upper(), s
+        ) for t, s, _k, _st in selected)
+        tail = ""
+        if presale_times:
+            tail = "；未起售车次开售目标已设为 %s %s" % (
+                self.sale_cfg["sale_date"], min(presale_times),
+            )
+        state = "已应用 %d 个预选组合：%s%s%s" % (
+            len(selected), summary, route_note, tail,
         )
-        self.log(
-            "已应用所选票：%s %s%s；点「开始抢票」后优先按此车次席别匹配"
-            % (code, seat, route_note)
-        )
+        self.state_var.set(state)
+        self.log(state + "；点「开始抢票」后优先按这些车次和席别匹配")
         bound = [name for name, _ in self._chosen_accounts() if name in self.account_targets]
         if bound:
             self.log(
@@ -3860,19 +3917,24 @@ class SaleModeDialog(tk.Toplevel):
 
 
 class PreviewDialog(tk.Toplevel):
-    """实时可选票列表：点选具体车次+席别并应用到抢票偏好。"""
+    """统一预选列表：可购、候补、未起售车次都可直接点击任意多选。"""
 
-    def __init__(self, app: App, candidates, target: TripTarget, waitlist_items=None):
+    def __init__(self, app: App, candidates, target: TripTarget, waitlist_items=None, presale_items=None):
         super().__init__(app)
         self.app = app
         self.candidates = list(candidates)
         self.waitlist_items = list(waitlist_items or [])
+        self.presale_items = list(presale_items or [])
         self.target = target
+        self.entries = []
+        self._selected_iids = []
+        self._last_click_iid = None
         self.title("可选票预览 · 选择你需要的票")
-        self.geometry("920x620")
-        self.minsize(860, 540)
+        self.geometry("1040x640")
+        self.minsize(940, 540)
         self.configure(bg=BG)
         self.transient(app)
+        presale_count = sum(len(item.get("seats") or []) for item in self.presale_items)
         header = tk.Frame(self, bg=NAVY, height=64)
         header.pack(fill="x")
         header.pack_propagate(False)
@@ -3888,9 +3950,8 @@ class PreviewDialog(tk.Toplevel):
         ).pack(side="left", padx=(14, 0), pady=(21, 12))
         tk.Label(
             header,
-            text="找到 %d 个可购组合%s" % (
-                len(self.candidates),
-                (" · %d 个候补候选" % len(self.waitlist_items)) if self.waitlist_items else "",
+            text="可购 %d · 候补 %d · 未起售 %d" % (
+                len(self.candidates), len(self.waitlist_items), presale_count,
             ),
             bg=PRIMARY, fg="white", font=("Microsoft YaHei UI", 9, "bold"),
             padx=10, pady=4,
@@ -3899,14 +3960,14 @@ class PreviewDialog(tk.Toplevel):
         footer = tk.Frame(self, bg=BG)
         footer.pack(side="bottom", fill="x", padx=18, pady=(0, 14))
         tk.Label(
-            footer, text="应用后会把该车次设为优先车次，并把所选席别排到第一位。",
+            footer, text="直接点击任意行即可切换选中/取消（支持间隔多选）；Shift 可连选；应用后写入优先车次、席别与开售目标。",
             bg=BG, fg=MUTED, font=("Microsoft YaHei UI", 9),
         ).pack(side="left")
         ttk.Button(
             footer, text="关闭", command=self.destroy, style="Ghost.TButton",
         ).pack(side="right")
         ttk.Button(
-            footer, text="使用所选车次和席别", command=self._apply_selected,
+            footer, text="应用所选预选（支持多选）", command=self._apply_selected,
             style="Accent.TButton",
         ).pack(side="right", padx=(0, 8))
 
@@ -3915,10 +3976,21 @@ class PreviewDialog(tk.Toplevel):
         info = tk.Frame(card.body, bg=PRIMARY_SOFT)
         info.pack(fill="x", pady=(0, 10))
         tk.Label(
-            info, text="点一行选中，再点右下角「使用所选车次和席别」；双击一行可直接应用。",
+            info, text="直接单击任意行即可选中或取消，无需按 Ctrl；可任意间隔多选。点击「应用所选预选」生效。",
             bg=PRIMARY_SOFT, fg=TEXT_SECONDARY, font=("Microsoft YaHei UI", 9),
             padx=12, pady=8, anchor="w",
-        ).pack(fill="x")
+        ).pack(side="left", fill="x", expand=True)
+        ttk.Button(
+            info, text="清空", command=self._clear_selection, style="Ghost.TButton",
+        ).pack(side="right", padx=(0, 8), pady=4)
+        ttk.Button(
+            info, text="全选", command=self._select_all, style="Ghost.TButton",
+        ).pack(side="right", padx=(0, 8), pady=4)
+        self.selection_label = tk.Label(
+            info, text="已选 0 项", bg=PRIMARY_SOFT, fg=PRIMARY_DARK,
+            font=("Microsoft YaHei UI", 9, "bold"), padx=8,
+        )
+        self.selection_label.pack(side="right")
         if self.waitlist_items:
             wl_frame = tk.Frame(card.body, bg=AMBER_SOFT)
             wl_frame.pack(fill="x", pady=(0, 10))
@@ -3947,14 +4019,14 @@ class PreviewDialog(tk.Toplevel):
 
         holder = tk.Frame(card.body, bg=SURFACE)
         holder.pack(fill="both", expand=True)
-        columns = ("train", "route", "depart", "arrive", "duration", "type", "seat", "count")
+        columns = ("train", "route", "depart", "arrive", "duration", "type", "seat", "count", "status")
         self.tree = ttk.Treeview(
-            holder, columns=columns, show="headings", selectmode="browse", height=8,
+            holder, columns=columns, show="headings", selectmode="extended", height=9,
         )
         headings = {
-            "train": ("车次", 85), "route": ("实际到发站", 145), "depart": ("出发", 75),
-            "arrive": ("到达", 75), "duration": ("历时", 80), "type": ("类型", 105),
-            "seat": ("席别", 90), "count": ("余票", 70),
+            "train": ("车次", 78), "route": ("实际到发站", 135), "depart": ("出发", 62),
+            "arrive": ("到达", 62), "duration": ("历时", 65), "type": ("类型", 78),
+            "seat": ("席别", 78), "count": ("余票", 58), "status": ("票务状态", 112),
         }
         for column, (label, width) in headings.items():
             self.tree.heading(column, text=label)
@@ -3963,39 +4035,108 @@ class PreviewDialog(tk.Toplevel):
         self.tree.configure(yscrollcommand=ybar.set)
         ybar.pack(side="right", fill="y")
         self.tree.pack(side="left", fill="both", expand=True)
-        for index, (ticket, seat) in enumerate(self.candidates):
+
+        def route_text(ticket):
+            return ticket.get("_route_label") or "%s→%s" % (
+                target.from_station, target.to_station,
+            )
+
+        for ticket, seat in self.candidates:
             count = int(ticket.get("seats", {}).get(seat, 0) or 0)
+            self.entries.append({"kind": "可购", "ticket": ticket, "seat": seat, "sale_time": "", "count": "有" if count >= 999 else str(count)})
+        for ticket, seat in self.waitlist_items:
+            self.entries.append({"kind": "候补", "ticket": ticket, "seat": seat, "sale_time": "", "count": "候补"})
+        for item in self.presale_items:
+            ticket = item.get("ticket") or {}
+            for seat in item.get("seats") or []:
+                self.entries.append({
+                    "kind": "未起售", "ticket": ticket, "seat": seat,
+                    "sale_time": str(item.get("sale_time") or ""),
+                    "count": "未起售",
+                })
+        for index, entry in enumerate(self.entries):
+            ticket, seat, kind = entry["ticket"], entry["seat"], entry["kind"]
+            status = ("未起售 %s" % entry["sale_time"]) if kind == "未起售" and entry["sale_time"] else kind
             self.tree.insert(
                 "", "end", iid=str(index), values=(
                     ticket.get("train_code", ""),
-                    ticket.get("_route_label") or "%s→%s" % (
-                        target.from_station, target.to_station,
-                    ),
+                    route_text(ticket),
                     ticket.get("start_time", ""),
                     ticket.get("arrive_time", ""),
                     ticket.get("duration", ""),
                     TRAIN_TYPE_LABELS.get(train_type_key(ticket.get("train_code", "")), "其他"),
-                    seat, "有" if count >= 999 else count,
+                    seat, entry["count"], status,
                 ),
             )
+        self.tree.bind("<ButtonRelease-1>", self._on_tree_click)
         self.tree.bind("<Double-1>", lambda event: self._apply_selected())
         self.protocol("WM_DELETE_WINDOW", self.destroy)
         self.update_idletasks()
         try:
-            x = app.winfo_rootx() + max(20, (app.winfo_width() - 920) // 2)
-            y = app.winfo_rooty() + max(20, (app.winfo_height() - 620) // 2)
-            self.geometry("920x620+%d+%d" % (max(0, x), max(0, y)))
+            x = app.winfo_rootx() + max(20, (app.winfo_width() - 1040) // 2)
+            y = app.winfo_rooty() + max(20, (app.winfo_height() - 640) // 2)
+            self.geometry("1040x640+%d+%d" % (max(0, x), max(0, y)))
         except tk.TclError:
             pass
         self.grab_set()
 
+    def _sync_selection(self):
+        valid = [iid for iid in self._selected_iids if iid in set(self.tree.get_children())]
+        self._selected_iids = valid
+        self.tree.selection_set(tuple(valid))
+        try:
+            self.selection_label.configure(text="已选 %d 项" % len(valid))
+        except tk.TclError:
+            pass
+
+    def _toggle_iid(self, iid):
+        if iid in self._selected_iids:
+            self._selected_iids.remove(iid)
+        else:
+            self._selected_iids.append(iid)
+
+    def _on_tree_click(self, event):
+        if self.tree.identify_region(event.x, event.y) not in ("cell", "tree"):
+            return "break"
+        iid = self.tree.identify_row(event.y)
+        if not iid:
+            return "break"
+        if (getattr(event, "state", 0) & 0x0001) and self._last_click_iid in list(self.tree.get_children()):
+            all_ids = list(self.tree.get_children())
+            try:
+                a = all_ids.index(self._last_click_iid)
+                b = all_ids.index(iid)
+                for item in all_ids[min(a, b):max(a, b) + 1]:
+                    if item not in self._selected_iids:
+                        self._selected_iids.append(item)
+            except ValueError:
+                self._toggle_iid(iid)
+        else:
+            self._toggle_iid(iid)
+        self._last_click_iid = iid
+        self._sync_selection()
+        return "break"
+
+    def _select_all(self):
+        self._selected_iids = list(self.tree.get_children())
+        self._sync_selection()
+
+    def _clear_selection(self):
+        self._selected_iids = []
+        self._sync_selection()
+
     def _apply_selected(self):
-        selection = self.tree.selection()
+        selection = list(self._selected_iids) if self._selected_iids else list(self.tree.selection())
         if not selection:
-            messagebox.showinfo("请选择", "请先在列表中选择一个车次与席别组合。", parent=self)
+            messagebox.showinfo("请选择", "请先在列表中点击选择至少一个车次与席别组合（可任意间隔多选）。", parent=self)
             return
-        ticket, seat = self.candidates[int(selection[0])]
-        self.app.apply_candidate(ticket, seat)
+        chosen = [self.entries[int(i)] for i in selection if i.isdigit() and int(i) < len(self.entries)]
+        if not chosen:
+            return
+        self.app.apply_candidates([
+            (entry["ticket"], entry["seat"], entry["kind"], entry["sale_time"])
+            for entry in chosen
+        ])
         self.destroy()
 
     def destroy(self):
