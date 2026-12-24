@@ -46,14 +46,19 @@ def run_readonly_check(target, cookie, *, time_mode="exact"):
             "removed": dict(report.get("removed") or {}),
             "examples": report.get("examples") or {},
             "time_mode": time_mode,
-            "matrix": _build_matrix(target, allowed_tickets, found, waitlist_found),
+            "presale": list(report.get("presale") or []),
+            "presale_count": len(report.get("presale") or []),
+            "matrix": _build_matrix(
+                target, allowed_tickets, found, waitlist_found,
+                report.get("presale") or [],
+            ),
         }
     finally:
         if sess is not None:
             sess.close()
 
 
-def _build_matrix(target, allowed_tickets, found, waitlist_found):
+def _build_matrix(target, allowed_tickets, found, waitlist_found, presale_results=()):
     direct = {
         (str(t.get("from_code") or "").upper(), str(t.get("to_code") or "").upper(), seat)
         for t, seat in found
@@ -62,6 +67,11 @@ def _build_matrix(target, allowed_tickets, found, waitlist_found):
         (str(t.get("from_code") or "").upper(), str(t.get("to_code") or "").upper(), seat)
         for t, seat in waitlist_found
     }
+    presale = {}
+    for item in presale_results or ():
+        key = (str(item.get("from_code") or "").upper(), str(item.get("to_code") or "").upper())
+        for seat in item.get("seats") or ():
+            presale[(key[0], key[1], str(seat))] = str(item.get("sale_time") or "以12306为准")
     by_route = {}
     for ticket in allowed_tickets:
         key = (str(ticket.get("from_code") or "").upper(), str(ticket.get("to_code") or "").upper())
@@ -76,6 +86,8 @@ def _build_matrix(target, allowed_tickets, found, waitlist_found):
                 cells[seat] = "可购"
             elif (key[0], key[1], seat) in waitlist:
                 cells[seat] = "候补"
+            elif (key[0], key[1], seat) in presale:
+                cells[seat] = "未起售 %s" % presale[(key[0], key[1], seat)]
             elif tickets:
                 cells[seat] = "无票"
             else:

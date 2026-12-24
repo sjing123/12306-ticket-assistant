@@ -162,6 +162,30 @@ def seat_waitlist_available(ticket: dict, seat: str) -> bool:
     return True
 
 
+def sale_time_text(ticket: dict) -> str:
+    """从 12306 button_text 提取官方起售时间，返回 HH:MM；解析失败返回空串。"""
+    text = str(ticket.get("button_text") or "").strip()
+    if not text:
+        return ""
+    match = re.search(r"(\d{1,2})\s*[点:：]\s*(\d{1,2})\s*分?\s*起售", text)
+    if not match:
+        match = re.search(r"(\d{1,2})\s*[点:：]\s*(\d{1,2})\s*分", text)
+    if not match:
+        return ""
+    hour, minute = int(match.group(1)), int(match.group(2))
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        return ""
+    return "%02d:%02d" % (hour, minute)
+
+
+def is_presale_ticket(ticket: dict) -> bool:
+    """是否为已排班但尚未到出发站起售时间的车次（未起售）。"""
+    if str(ticket.get("can_buy") or "").strip().upper() == "IS_TIME_NOT_BUY":
+        return True
+    text = str(ticket.get("button_text") or "")
+    return "起售" in text and ("点" in text or ":" in text or "：" in text)
+
+
 def query(sess: RailSession, train_date: str, from_code: str, to_code: str,
           url: str | None = None):
     """返回 (tickets, c_url)。单行损坏只跳过该行；登录/限流异常继续上抛。"""
@@ -431,6 +455,7 @@ def candidate_and_waitlist_report(
 
     results: list[tuple[dict, str]] = []
     waitlist_results: list[tuple[dict, str]] = []
+    presale_results: list[dict] = []
     for ticket in ordered:
         code = str(ticket.get("train_code", "")).upper()
         if code in excluded:
@@ -453,6 +478,25 @@ def candidate_and_waitlist_report(
                 removed["arrive_time"] += 1
                 add_example("arrive_time", {
                     "train_code": code, "arrive_time": ticket.get("arrive_time", ""),
+                })
+                continue
+        if is_presale_ticket(ticket):
+            raw_statuses = ticket.get("seat_status") or {}
+            presale_seats = [
+                seat for seat in seat_order
+                if str(raw_statuses.get(seat, "")).strip() == "*"
+            ]
+            if presale_seats:
+                presale_results.append({
+                    "ticket": ticket,
+                    "train_code": str(ticket.get("train_code") or ""),
+                    "start_time": str(ticket.get("start_time") or ""),
+                    "arrive_time": str(ticket.get("arrive_time") or ""),
+                    "sale_time": sale_time_text(ticket),
+                    "button_text": str(ticket.get("button_text") or ""),
+                    "seats": presale_seats,
+                    "from_code": str(ticket.get("from_code") or ""),
+                    "to_code": str(ticket.get("to_code") or ""),
                 })
                 continue
         seat_counts = ticket.get("seats") or {}
@@ -521,6 +565,8 @@ def candidate_and_waitlist_report(
             }
             for ticket, seat in waitlist_results[:5]
         ],
+        "presale": presale_results,
+        "presale_count": len(presale_results),
     }
     return results, waitlist_results, report
 

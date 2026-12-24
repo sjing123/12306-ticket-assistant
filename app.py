@@ -2953,6 +2953,20 @@ class App(tk.Tk):
                 "提示：到达时间上限当前为 %s，并未覆盖到 23:59；全天请直接选「全天」预设。"
                 % windows.get("arrive_to")
             )
+        presale = report.get("presale") or []
+        if presale:
+            lines.append("")
+            lines.append("另有 %d 趟已排班、尚未到起售时间的车次（不是无票）：" % len(presale))
+            for item in presale[:12]:
+                lines.append(
+                    "  %s %s→%s：%s 起售（%s）"
+                    % (
+                        item.get("train_code", ""), item.get("start_time", ""),
+                        item.get("arrive_time", ""),
+                        item.get("sale_time") or "以12306为准",
+                        "、".join(item.get("seats") or ()),
+                    )
+                )
         lines.append("")
         lines.append("这是当前全部筛选条件叠加后的结果，不代表 12306 上全天没有票。修改条件后请重新查询。")
         return "\n".join(lines)
@@ -2971,10 +2985,15 @@ class App(tk.Tk):
             messagebox.showerror("查询失败", error, parent=self)
             return
         if not candidates:
+            presale_count = len((report or {}).get("presale") or [])
             if waitlist_items:
                 self.state_var.set(
                     "当前无可直接购买车票；发现 %d 个官方候补候选，请在 12306 手动提交"
                     % len(waitlist_items)
+                )
+            elif presale_count:
+                self.state_var.set(
+                    "当前无可直接购买车票；发现 %d 趟尚未起售，请查看起售时间" % presale_count
                 )
             else:
                 self.state_var.set("当前筛选条件下没有匹配车次，请查看筛选诊断")

@@ -127,12 +127,17 @@ class CandidatePlanDialog(tk.Toplevel):
         removed = result.get("removed") or {}
         parts = ["%s %d" % (k, int(v)) for k, v in removed.items() if int(v or 0)]
         self.readonly_var.set(
-            "只读查询：%d 个站对；12306 返回去重车次 %d；可购 %d；可候补 %d；被条件排除 %s"
+            "只读查询：%d 个站对；12306 返回去重车次 %d；可购 %d；可候补 %d；未起售 %d%s；被条件排除 %s"
             % (
                 int(result.get("route_requests", 0) or 0),
                 int(result.get("unique_rows", 0) or 0),
                 int(result.get("direct_matches", 0) or 0),
                 int(result.get("waitlist_matches", 0) or 0),
+                int(result.get("presale_count", 0) or 0),
+                ("（最近 %s 起售）" % min(
+                    (str(item.get("sale_time")) for item in (result.get("presale") or []) if item.get("sale_time")),
+                    default="以12306为准",
+                )),
                 "、".join(parts) if parts else "无",
             )
         )
@@ -176,8 +181,30 @@ class CandidatePlanDialog(tk.Toplevel):
             ).grid(row=row_index, column=0, sticky="w")
             for col, seat in enumerate(seats, 1):
                 status = (row.get("seats") or {}).get(seat, "—")
-                bg, fg = colors.get(status, ("#F1F5F9", TEXT_SECONDARY))
+                if status.startswith("未起售"):
+                    bg, fg = ("#EAF2FF", PRIMARY_DARK)
+                else:
+                    bg, fg = colors.get(status, ("#F1F5F9", TEXT_SECONDARY))
                 tk.Label(
                     self.matrix_frame, text=status, bg=bg, fg=fg, padx=6, pady=3,
                     font=("Microsoft YaHei UI", 8, "bold"),
                 ).grid(row=row_index, column=col, sticky="ew", padx=1, pady=1)
+        presale = result.get("presale") or []
+        if presale:
+            lines = []
+            for item in presale[:12]:
+                lines.append(
+                    "%s %s→%s：%s 起售（%s）"
+                    % (
+                        item.get("train_code", ""), item.get("start_time", ""),
+                        item.get("arrive_time", ""),
+                        item.get("sale_time") or "以12306为准",
+                        "、".join(item.get("seats") or ()),
+                    )
+                )
+            tk.Label(
+                self.matrix_frame,
+                text="已排班但尚未起售的车次：" + "；".join(lines),
+                bg=SURFACE, fg=PRIMARY_DARK, anchor="w", justify="left",
+                wraplength=760, font=("Microsoft YaHei UI", 8),
+            ).grid(row=len(matrix) + 1, column=0, columnspan=len(seats) + 1, sticky="w", pady=(6, 0))
