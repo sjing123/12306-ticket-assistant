@@ -3,6 +3,11 @@
 import tkinter as tk
 import unittest
 from types import SimpleNamespace
+import os
+import tempfile
+
+# 测试隔离：单独运行本模块时 App() 也不能写真实用户的 cache/logs。
+os.environ["TICKET12306_LOG_DIR"] = tempfile.mkdtemp(prefix="ticket12306_test_logs_")
 
 
 def _tk_available():
@@ -52,6 +57,11 @@ class PreviewMultiSelectTest(unittest.TestCase):
             self.assertEqual(app.selected_seats[:2], ["二等座", "一等座"])
             self.assertEqual(app.sale_cfg["sale_time"], "15:45")
         finally:
+            try:
+                for job in app.tk.call("after", "info"):
+                    app.after_cancel(job)
+            except Exception:
+                pass
             app.destroy()
 
 

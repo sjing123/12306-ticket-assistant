@@ -629,8 +629,9 @@ class App(tk.Tk):
         self._preview_dialog: PreviewDialog | None = None
         self._date_dialog: CalendarDialog | None = None
 
+        self._log_dir = os.environ.get("TICKET12306_LOG_DIR") or LOG_DIR
         self._log = configure_logging(
-            LOG_DIR, gui_callback=lambda line: self.events.put(("log", line))
+            self._log_dir, gui_callback=lambda line: self.events.put(("log", line))
         )
         self.stations = load_stations()
         self.station_names = sorted({
@@ -666,6 +667,14 @@ class App(tk.Tk):
         self.nav_items: dict[str, NavItem] = {}
         self._pages: dict[str, tk.Frame] = {}
         self._current_page = ""
+        self._log_buffer: list[str] = []
+        self._login_check_generation = 0
+        self._login_check_watchdog = None
+        self._candidate_checkup_generation = 0
+        self._candidate_checkup_watchdog = None
+        self._preview_watchdog = None
+        self._preview_generation = 0
+        self._preview_cancel = None
 
         self._configure_styles()
         self.sale_cfg = {
@@ -923,17 +932,38 @@ class App(tk.Tk):
         self.tab_tasks = self._pages["tasks"]
         self.tab_log = self._pages["log"]
         self.tab_accounts = self._pages["accounts"]
-        self._build_trip_tab()
-        self._build_people_tab()
-        self._build_tasks_tab()
-        self._build_log_tab()
-        self._build_accounts_tab()
-        self._render_accounts()
-        self._render_seat_list()
-        self._render_contacts([])
+        self._built_pages: set[str] = set()
+        self._ensure_page("trip")
         self._bind_dock_summary_traces()
         self._update_dock_summary()
         self._show_page("trip")
+
+    def _ensure_page(self, key: str):
+        """按需构建页面：启动时只建行程页，其余页面首次打开时再创建。"""
+        pages = getattr(self, "_pages", {})
+        if key not in pages or key in getattr(self, "_built_pages", set()):
+            return
+        self._built_pages.add(key)
+        builders = {
+            "trip": self._build_trip_tab,
+            "people": self._build_people_tab,
+            "tasks": self._build_tasks_tab,
+            "log": self._build_log_tab,
+            "accounts": self._build_accounts_tab,
+        }
+        builder = builders.get(key)
+        if builder is None:
+            return
+        builder()
+        if key == "people":
+            self._render_seat_list()
+            self._render_contacts(getattr(self, "_pending_contact_names", None))
+        elif key == "accounts":
+            self._render_accounts()
+        elif key == "tasks":
+            self._refresh_task_summary(final=False)
+        elif key == "log":
+            self._flush_log_buffer()
 
     def _build_sidebar(self):
         brand = tk.Frame(self.sidebar, bg=SIDEBAR)
@@ -1229,6 +1259,7 @@ class App(tk.Tk):
         page = self._pages.get(key)
         if page is None:
             return
+        self._ensure_page(key)
         page_meta = {
             "trip": (
                 "行程与车次",
@@ -1723,6 +1754,12 @@ class App(tk.Tk):
             header, text="清空显示", command=self._clear_log_view, style="Small.TButton",
         ).pack(side="right", padx=(6, 0))
         ttk.Button(
+            header, text="打开日志文件", command=self._open_log_file, style="Small.TButton",
+        ).pack(side="right", padx=(6, 0))
+        ttk.Button(
+            header, text="加载磁盘日志", command=self._load_log_file_tail, style="Small.TButton",
+        ).pack(side="right", padx=(6, 0))
+        ttk.Button(
             header, text="复制日志", command=self._copy_logs, style="SmallAccent.TButton",
         ).pack(side="right")
         self.log_box = scrolledtext.ScrolledText(
@@ -1935,6 +1972,8 @@ class App(tk.Tk):
     # ---------------- 席位、联系人渲染 ----------------
 
     def _render_seat_list(self):
+        if "people" not in getattr(self, "_built_pages", set()):
+            return
         self.seat_listbox.delete(0, "end")
         for index, seat in enumerate(self.selected_seats, 1):
             self.seat_listbox.insert("end", "%02d    %s" % (index, seat))
@@ -1978,6 +2017,9 @@ class App(tk.Tk):
         self._render_seat_list()
 
     def _render_contacts(self, names=None):
+        if "people" not in getattr(self, "_built_pages", set()):
+            self._pending_contact_names = list(names) if names is not None else None
+            return
         for child in self.contact_inner.winfo_children():
             child.destroy()
         if names is None:
@@ -2044,6 +2086,8 @@ class App(tk.Tk):
                 self.account_contacts.pop(name, None)
 
     def _render_accounts(self):
+        if "accounts" not in getattr(self, "_built_pages", set()):
+            return
         for child in self.account_inner.winfo_children():
             child.destroy()
         self.account_btns = {}
@@ -2126,13 +2170,31 @@ class App(tk.Tk):
     # ---------------- 事件泵 ----------------
 
     def _drain_events(self):
+        if getattr(self, "_shutdown_done", False):
+            return
+        try:
+            self._drain_events_once()
+        except Exception:
+            try:
+                self._log.exception("事件分发异常（已自动恢复调度）")
+            except Exception:
+                pass
+        finally:
+            if not getattr(self, "_shutdown_done", False):
+                try:
+                    self.after(120, self._drain_events)
+                except tk.TclError:
+                    pass
+
+    def _drain_events_once(self):
         if self._shutdown_done:
             return
+        log_lines = []
         try:
             while True:
                 kind, payload = self.events.get_nowait()
                 if kind == "log":
-                    self._append_log(payload)
+                    log_lines.append(str(payload))
                 elif kind == "contacts":
                     self._render_contacts(payload)
                 elif kind == "login_check_done":
@@ -2141,6 +2203,8 @@ class App(tk.Tk):
                     self._on_task_status(payload)
                 elif kind == "preview_done":
                     self._on_preview_done(payload)
+                elif kind == "preview_progress":
+                    self._on_preview_progress(payload)
                 elif kind == "notify_test_done":
                     self._on_notify_test_done(payload)
                 elif kind == "candidate_checkup_done":
@@ -2149,24 +2213,98 @@ class App(tk.Tk):
                     self._on_job_result(*payload)
         except queue.Empty:
             pass
-        self.after(120, self._drain_events)
+        if log_lines:
+            self._append_log_lines(log_lines)
 
     def _append_log(self, line: str):
-        upper = line.upper()
-        if any(word in line for word in ("失败", "异常", "失效", "错误")) or " ERROR " in upper:
-            tag = "error"
-        elif any(word in line for word in ("待核对", "警告", "退避", "重试")) or " WARNING " in upper:
-            tag = "warn"
-        elif any(word in line for word in ("成功", "有效", "通过")):
-            tag = "success"
-        else:
-            tag = "info"
+        self._append_log_lines([str(line)])
+
+    def _append_log_lines(self, lines):
+        if not lines:
+            return
+        # 非当前日志页只缓存文本，不操作 Text 控件；切到日志页时再一次性刷新。
+        if (getattr(self, "_current_page", "") != "log"
+                or "log" not in getattr(self, "_built_pages", set())):
+            buffer = getattr(self, "_log_buffer", None)
+            if buffer is None:
+                self._log_buffer = []
+                buffer = self._log_buffer
+            buffer.extend(lines)
+            if len(buffer) > 2000:
+                del buffer[:-2000]
+            return
+        self._insert_log_lines(lines)
+
+    def _insert_log_lines(self, lines):
+        if not hasattr(self, "log_box"):
+            return
+
+        def tag_for(line):
+            upper = line.upper()
+            if any(word in line for word in ("失败", "异常", "失效", "错误")) or " ERROR " in upper:
+                return "error"
+            if any(word in line for word in ("待核对", "警告", "退避", "重试")) or " WARNING " in upper:
+                return "warn"
+            if any(word in line for word in ("成功", "有效", "通过")):
+                return "success"
+            return "info"
+
+        try:
+            self.log_box.configure(state="normal")
+            for line in lines:
+                self.log_box.insert("end", line + "\n", tag_for(line))
+            # 限制历史行数，避免长时间运行后 Text 越来越大。
+            line_count = int(self.log_box.index("end-1c").split(".")[0])
+            if line_count > 1200:
+                self.log_box.delete("1.0", "%d.0" % (line_count - 1000))
+            self.log_box.see("end")
+            self.log_box.configure(state="disabled")
+        except tk.TclError:
+            pass
+
+    def _flush_log_buffer(self):
+        buffer = getattr(self, "_log_buffer", None)
+        if not buffer:
+            return
+        lines = list(buffer)
+        self._log_buffer = []
+        self._insert_log_lines(lines)
+
+    def _disk_log_path(self):
+        return os.path.join(getattr(self, "_log_dir", LOG_DIR), "ticket12306.log")
+
+    def _load_log_file_tail(self, max_lines: int = 600):
+        """从磁盘日志加载最近若干行到界面，用于弥补重启/界面缓冲丢失。"""
+        path = self._disk_log_path()
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                lines = fh.readlines()[-max(1, int(max_lines)):]
+        except Exception as exc:
+            self.log("读取磁盘日志失败：%s" % redact_text(str(exc)))
+            return
+        if "log" not in getattr(self, "_built_pages", set()):
+            self._ensure_page("log")
+        if not hasattr(self, "log_box"):
+            return
         self.log_box.configure(state="normal")
-        self.log_box.insert("end", line + "\n", tag)
-        self.log_box.see("end")
+        self.log_box.delete("1.0", "end")
         self.log_box.configure(state="disabled")
+        self._insert_log_lines([line.rstrip("\r\n") for line in lines])
+        self.state_var.set("已从磁盘日志加载最近 %d 行（%s）" % (len(lines), path))
+
+    def _open_log_file(self):
+        path = self._disk_log_path()
+        try:
+            if hasattr(os, "startfile"):
+                os.startfile(path)
+            else:
+                webbrowser.open("file://" + path)
+        except Exception as exc:
+            self.log("打开日志文件失败：%s" % redact_text(str(exc)))
 
     def _copy_logs(self):
+        if not hasattr(self, "log_box"):
+            return
         text = self.log_box.get("1.0", "end-1c")
         self.clipboard_clear()
         self.clipboard_append(text)
@@ -2174,6 +2312,8 @@ class App(tk.Tk):
             self.state_var.set("已复制运行日志到剪贴板")
 
     def _clear_log_view(self):
+        if not hasattr(self, "log_box"):
+            return
         self.log_box.configure(state="normal")
         self.log_box.delete("1.0", "end")
         self.log_box.configure(state="disabled")
@@ -2270,19 +2410,42 @@ class App(tk.Tk):
         target = dialog.target
         time_mode_var = getattr(self, "time_mode_var", None)
         time_mode = time_mode_var.get() if time_mode_var is not None else "exact"
+        self._candidate_checkup_dialog = dialog
         dialog.set_checking()
+        self._candidate_checkup_generation = int(
+            getattr(self, "_candidate_checkup_generation", 0) or 0
+        ) + 1
+        generation = self._candidate_checkup_generation
         def worker():
             try:
                 result = run_readonly_check(target, cookie, time_mode=time_mode)
-                self.events.put(("candidate_checkup_done", (dialog, result, "")))
+                self.events.put(("candidate_checkup_done", (dialog, result, "", generation)))
             except AuthExpired as exc:
-                self.events.put(("candidate_checkup_done", (dialog, None, "登录态失效：" + redact_text(exc))))
+                self.events.put(("candidate_checkup_done", (dialog, None, "登录态失效：" + redact_text(exc), generation)))
             except Exception as exc:
-                self.events.put(("candidate_checkup_done", (dialog, None, "查询失败：" + redact_text(exc))))
+                self.events.put(("candidate_checkup_done", (dialog, None, "查询失败：" + redact_text(exc), generation)))
         threading.Thread(target=worker, name="ticket-candidate-checkup", daemon=True).start()
+        self._arm_watchdog("_candidate_checkup_watchdog", 30000, self._candidate_checkup_timeout)
+
+    def _candidate_checkup_timeout(self):
+        self._candidate_checkup_watchdog = None
+        self._candidate_checkup_generation = int(
+            getattr(self, "_candidate_checkup_generation", 0) or 0
+        ) + 1
+        dialog = getattr(self, "_candidate_checkup_dialog", None)
+        try:
+            if dialog is not None and dialog.winfo_exists():
+                dialog.set_readonly_result({}, "只读查询体检超时（30 秒），已解除界面等待；请稍后重试")
+        except Exception:
+            pass
+        self.log("只读查询体检超时（30 秒），已解除界面等待；后台旧结果将被忽略")
 
     def _on_candidate_checkup_done(self, payload):
-        dialog, result, error = payload
+        dialog, result, error = payload[:3]
+        generation = payload[3] if len(payload) > 3 else None
+        if generation is not None and generation != getattr(self, "_candidate_checkup_generation", generation):
+            return
+        self._cancel_watchdog("_candidate_checkup_watchdog")
         try:
             exists = dialog is not None and dialog.winfo_exists()
         except Exception:
@@ -2354,16 +2517,47 @@ class App(tk.Tk):
             self.login_var.set("登录态：无账号")
             return
         self._checking_login = True
+        self._login_check_generation = int(getattr(self, "_login_check_generation", 0) or 0) + 1
+        generation = self._login_check_generation
         self._update_controls()
         self.state_var.set("正在检查账号登录态与联系人 ...")
         self.log("开始检查 %d 个账号的登录态 ..." % len(self.account_cookies))
         accounts = list(self.account_cookies.items())
         threading.Thread(
-            target=self._check_login_worker, args=(accounts,),
+            target=self._check_login_worker, args=(accounts, generation),
             name="ticket-login-check", daemon=True,
         ).start()
+        self._arm_watchdog("_login_check_watchdog", 30000, self._login_check_timeout)
 
-    def _check_login_worker(self, accounts):
+    def _arm_watchdog(self, attr, delay, callback):
+        try:
+            old = getattr(self, attr, None)
+            if old is not None:
+                self.after_cancel(old)
+            setattr(self, attr, self.after(delay, callback))
+        except tk.TclError:
+            setattr(self, attr, None)
+
+    def _cancel_watchdog(self, attr):
+        try:
+            job = getattr(self, attr, None)
+            if job is not None:
+                self.after_cancel(job)
+        except tk.TclError:
+            pass
+        setattr(self, attr, None)
+
+    def _login_check_timeout(self):
+        self._login_check_watchdog = None
+        if not getattr(self, "_checking_login", False):
+            return
+        self._checking_login = False
+        self._login_check_generation = int(getattr(self, "_login_check_generation", 0) or 0) + 1
+        self._update_controls()
+        self.state_var.set("检查登录超时（30 秒），已解除界面等待；可稍后重试")
+        self.log("检查登录超时（30 秒），已解除界面等待；后台旧结果将被忽略")
+
+    def _check_login_worker(self, accounts, generation=None):
         statuses: dict[str, str] = {}
         contacts_by_account: dict[str, list[str]] = {}
         names_union: list[str] = []
@@ -2409,10 +2603,14 @@ class App(tk.Tk):
             )
         self.events.put((
             "login_check_done",
-            (statuses, names_union, ok, len(statuses), len(archived), contacts_by_account),
+            (statuses, names_union, ok, len(statuses), len(archived), contacts_by_account, generation),
         ))
 
     def _on_login_check_done(self, payload):
+        generation = payload[6] if len(payload) > 6 else None
+        if generation is not None and generation != getattr(self, "_login_check_generation", generation):
+            return
+        self._cancel_watchdog("_login_check_watchdog")
         statuses, names_union, ok, total = payload[:4]
         archived_count = payload[4] if len(payload) > 4 else 0
         if len(payload) > 5 and isinstance(payload[5], dict):
@@ -2725,33 +2923,83 @@ class App(tk.Tk):
             return
         self._save_preferences()
         self._previewing = True
+        self._preview_generation = int(getattr(self, "_preview_generation", 0) or 0) + 1
+        generation = self._preview_generation
+        self._preview_cancel = threading.Event()
+        cancel_event = self._preview_cancel
         self._update_controls()
         self.state_var.set("正在按当前选票条件查询可选票 ...")
         account, cookie = chosen[0]
         self.log("使用账号 %s 按主界面当前行程查询可选票（只查询，不会下单）" % account)
         threading.Thread(
             target=self._preview_worker,
-            args=(account, cookie, target, self.time_mode_var.get()),
+            args=(account, cookie, target, self.time_mode_var.get(), generation, cancel_event),
             name="ticket-preview", daemon=True,
         ).start()
-
-    def _preview_worker(self, account, cookie, target, time_mode="exact"):
-        sess = None
         try:
+            old_job = getattr(self, "_preview_watchdog", None)
+            if old_job is not None:
+                self.after_cancel(old_job)
+            self._preview_watchdog = self.after(30000, self._preview_timeout)
+        except tk.TclError:
+            self._preview_watchdog = None
+
+    def _preview_timeout(self):
+        self._preview_watchdog = None
+        if not getattr(self, "_previewing", False):
+            return
+        # 网络请求可能卡在系统层；解除界面等待，旧线程返回后按 generation 丢弃。
+        cancel = getattr(self, "_preview_cancel", None)
+        if cancel is not None:
+            cancel.set()
+        self._previewing = False
+        self._preview_generation = int(getattr(self, "_preview_generation", 0) or 0) + 1
+        self._update_controls()
+        self.state_var.set("查询可选票超时（30 秒），已解除界面锁定；可稍后重试")
+        self.log("查询可选票超时（30 秒），已解除界面锁定；后台旧请求结果将被忽略")
+
+    def _preview_worker(self, account, cookie, target, time_mode="exact",
+                        generation=None, cancel_event=None):
+        sess = None
+
+        def cancelled():
+            return cancel_event is not None and cancel_event.is_set()
+
+        def progress(text):
+            if generation is not None:
+                self.events.put(("preview_progress", (generation, text)))
+
+        try:
+            progress("正在初始化 12306 查询会话 …")
             sess = RailSession(cookie, background_interval=3.0, transaction_interval=0.5)
             sess.bootstrap()
+            if cancelled():
+                return
+            progress("正在获取余票查询路径 …")
             query_url = discover_query_path(sess)
+            if cancelled():
+                return
             route_options = target.route_options()
             collector = RouteTicketCollector(route_options)
+            total_routes = len(route_options)
             while True:
                 pending = collector.pending_routes()
                 if not pending:
                     break
                 route = pending[0]
+                if cancelled():
+                    return
+                progress("正在查询站对 %d/%d：%s …" % (
+                    min(total_routes, len(collector.queried_routes) + 1),
+                    total_routes, route.label,
+                ))
                 tickets, _ = query(
                     sess, target.train_date, route.from_code, route.to_code, query_url
                 )
                 collector.add(route, tickets)
+                if cancelled():
+                    return
+            progress("正在整理候选结果 …")
             allowed_tickets = collector.tickets()
             found, waitlist_found, report = candidate_and_waitlist_report(
                 allowed_tickets, target.trains, target.seats,
@@ -2790,14 +3038,14 @@ class App(tk.Tk):
 
             candidates = decorate(found)
             waitlist_items = decorate(waitlist_found)
-            self.events.put(("preview_done", (candidates, None, target, report, waitlist_items)))
+            self.events.put(("preview_done", (candidates, None, target, report, waitlist_items, generation)))
         except AuthExpired as exc:
             self.events.put((
-                "preview_done", (None, "登录态失效：" + redact_text(exc), target, None, []),
+                "preview_done", (None, "登录态失效：" + redact_text(exc), target, None, [], generation),
             ))
         except Exception as exc:
             self.events.put((
-                "preview_done", (None, "查询失败：" + redact_text(exc), target, None, []),
+                "preview_done", (None, "查询失败：" + redact_text(exc), target, None, [], generation),
             ))
         finally:
             if sess is not None:
@@ -2971,8 +3219,23 @@ class App(tk.Tk):
         lines.append("这是当前全部筛选条件叠加后的结果，不代表 12306 上全天没有票。修改条件后请重新查询。")
         return "\n".join(lines)
 
+    def _on_preview_progress(self, payload):
+        generation, text = payload
+        if generation != getattr(self, "_preview_generation", None) or not self._previewing:
+            return
+        self.state_var.set(str(text))
+
     def _on_preview_done(self, payload):
-        candidates, error, target, report, waitlist_items = payload
+        candidates, error, target, report, waitlist_items = payload[:5]
+        generation = payload[5] if len(payload) > 5 else None
+        if generation is not None and generation != getattr(self, "_preview_generation", generation):
+            return
+        try:
+            if getattr(self, "_preview_watchdog", None) is not None:
+                self.after_cancel(self._preview_watchdog)
+        except tk.TclError:
+            pass
+        self._preview_watchdog = None
         waitlist_items = list(waitlist_items or [])
         self._previewing = False
         self._update_controls()
@@ -3274,6 +3537,8 @@ class App(tk.Tk):
             self.after(200, self._tick_sale_status)
 
     def _reset_task_rows(self, jobs):
+        if "tasks" not in getattr(self, "_built_pages", set()):
+            self._ensure_page("tasks")
         for item in self.task_tree.get_children():
             self.task_tree.delete(item)
         self.task_rows = {}
@@ -3520,6 +3785,16 @@ class App(tk.Tk):
             self._shutdown()
 
     def stop(self):
+        if self._previewing and not self._running:
+            cancel = getattr(self, "_preview_cancel", None)
+            if cancel is not None:
+                cancel.set()
+            self._preview_generation = int(getattr(self, "_preview_generation", 0) or 0) + 1
+            self._previewing = False
+            self._update_controls()
+            self.state_var.set("已取消可选票查询")
+            self.log("已取消可选票查询；后台旧请求结果将被忽略")
+            return
         if not self._running or self._competition is None:
             return
         self._stop_requested = True
@@ -3540,13 +3815,20 @@ class App(tk.Tk):
     def _update_controls(self):
         normal_or_disabled = "disabled" if self._is_busy() else "normal"
         for button in (
-            self.qr_btn, self.login_btn, self.manage_btn, self.watch_btn, self.buy_btn,
-            self.sale_btn, self.preview_btn,
+            getattr(self, "qr_btn", None), getattr(self, "login_btn", None),
+            getattr(self, "manage_btn", None), getattr(self, "watch_btn", None),
+            getattr(self, "buy_btn", None), getattr(self, "sale_btn", None),
+            getattr(self, "preview_btn", None),
         ):
-            button.configure(state=normal_or_disabled)
-        self.stop_btn.configure(
-            state="normal" if (self._running and not self._stop_requested) else "disabled"
-        )
+            if button is not None:
+                button.configure(state=normal_or_disabled)
+        stop_btn = getattr(self, "stop_btn", None)
+        if stop_btn is not None:
+            stop_btn.configure(
+                state="normal" if (
+                    (self._running and not self._stop_requested) or self._previewing
+                ) else "disabled"
+            )
         if hasattr(self, "stop_job_btn"):
             self.stop_job_btn.configure(state="normal" if self._running else "disabled")
 

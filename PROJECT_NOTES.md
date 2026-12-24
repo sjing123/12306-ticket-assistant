@@ -140,3 +140,13 @@ python -m PyInstaller --noconfirm --clean --distpath "$root\dist_onedir_new" --w
 - UI 提示：账号页副标题/说明明确“想用哪个就勾哪个，只想用一个只勾它；一个失效只跳过自己”；未勾选账号不进入 chosen。演示截图确认新文案未溢出。
 - 测试：首次误覆盖了已存在的 `tests/test_account_isolation.py`（账号身份唯一性10项），立即从 HEAD 原样恢复，新测试另存 `tests/test_account_start_isolation.py` 7项。主仓库全量 200 项通过，其中含原身份隔离10项与新增7项。
 - 发布：版本升至 v1.3.3（一并包含 v1.3.2 开售防误配/诊断与 v1.3.3 多账号隔离）；代码、新测试、文档已同步 WorkBuddy，两边全量 200 项测试通过。提交并推送 main，由最终源码重打 v1.3.3 便携包并发布 GitHub Release；以前的 v1.3.1 仍是历史版本。
+
+## v1.3.19 公开版同步个人版界面稳定性修复（2026-12-24）
+
+- 来源：个人版 v1.34.4 的专属稳定性修复，公开版此前的 monolithic `app.py` 没有这些改动；本次只同步稳定性修复，不搬个人版的登录保活、实验标签、遥测等新功能。
+- 懒加载：`_build_ui` 只调用 `_ensure_page("trip")`；`_show_page(key)` 首次访问时构建对应页面；`_ensure_page` 建页后按页补渲染（people→席别+联系人、accounts→账号列表、tasks→任务汇总、log→刷新日志缓冲）。`_reset_task_rows` 自动 `_ensure_page("tasks")`。`_render_seat_list`/`_render_accounts` 在页面未构建时直接返回，`_render_contacts` 把名字存到 `_pending_contact_names` 等 people 页构建时恢复。`_update_controls` 全部用 `getattr` 取按钮，避免懒加载后 `manage_btn` 未定义。
+- 事件泵：`_drain_events` 外层 try/except/finally 始终重新 `after(120, ...)`；`_drain_events_once` 负责取队列，单次异常只记日志不中断后续刷新。日志事件先收集，循环结束批量写入。
+- 日志：`_append_log_lines` 在非日志页/日志页未构建时写 `_log_buffer`（上限 2000 行），`_flush_log_buffer` 在建页时刷新；`_insert_log_lines` 保留标签着色并把 Text 限制在约 1200 行；新增 `_load_log_file_tail(max_lines=600)`、`_open_log_file`。`App.__init__` 用 `TICKET12306_LOG_DIR` 或默认 `cache/logs` 存为 `self._log_dir`，写日志与读磁盘日志都用它。
+- watchdog/generation：`_arm_watchdog`/`_cancel_watchdog`；登录检查、只读查询体检、可选票查询各有 30 秒 async watchdog 与递增 generation；`_on_*_done` 先比对 generation，过期结果直接丢弃，完成时取消 watchdog。可选票预览：`preview_tickets` 新建 `threading.Event` 作为 `_preview_cancel`，worker 在初始化/取路径/每个站对/整理前检查取消并发送 `preview_progress` 事件；`stop()` 在仅预览时置位取消事件、递增 generation、解锁界面；`_preview_done` payload 现在是 6 元组 `(candidates, error, target, report, waitlist_items, generation)`（旧的 5 元组仍兼容，generation 取 None 视为当前代）。
+- 回归：`tests/test_lazy_ui.py` 8 项（懒加载启动/任务页自建、联系人恢复、预览超时与过期结果、进度代际、停止取消、登录/体检 watchdog、日志缓冲与磁盘尾读/按钮、事件泵异常自恢复）；公开版全量 `python -B -m unittest discover -s tests -p "test_*.py"` → 222 项通过。`tests/test_preview_multiselect.py` 的销毁步骤同时取消挂起 after，避免测试进程 Tcl 定时器噪声。
+- 公开版无登录保活（`_login_keepalive_tick`/`_verify_and_persist_account`/`return_cookie`）功能，故本次不涉及该项；如后续需要同步登录保活，应另立批次连同 `login_qr.verify_cookie(return_cookie=True)` 一起移植并补对应测试。
