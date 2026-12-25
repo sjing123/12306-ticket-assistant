@@ -187,3 +187,4 @@ python -m PyInstaller --noconfirm --clean --distpath "$root\dist_onedir_new" --w
 - v1.6.4：修复 v1.6.3 中 `wait_visibility()` 对已可见关闭确认框永久阻塞导致直接点 X 卡死；移除该调用，新增真实 Tk 关闭确认框可见/返回回归测试。
 - v1.6.5：修复最小化还原后关闭确认框仍不可见的真因——Windows Tk 对刚从最小化还原的父窗口设置 `transient` 会使子窗口保持 withdrawn，同时 grab_set 生效导致假死；关闭确认框彻底移除 `transient(app)`，新增 iconify→deiconify→ask_close_action 真实 Tk 回归测试。
 - v1.6.6：修复 Windows GitHub Actions 测试失败——`test_ui_layout.py` 不再硬编码 760px 高度，按 `max(520, screen_h-80)` 断言自适应高度；内容超高时要求纵向滚动条并验证可滚动到底部按钮；新增 768 高屏幕模拟回归测试。
+- v1.6.7：修复 v1.6.6 测试在远程 768 高屏分支的 `AttributeError`（ScrollFrame 无 canvasy → 改用 `sale_scroll.canvas.canvasy(0)`）；workflow 增失败注解和 Step Summary 便于后续远程诊断。

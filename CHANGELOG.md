@@ -1,5 +1,10 @@
 # 更新日志
 
+## v1.6.7 - 2026-12-25
+
+- 修复 v1.6.6 布局测试在 768 高 CI 上仍报 `ERROR`：滚动分支中 `ScrollFrame.canvasy()` 不存在，改为 `sale_scroll.canvas.canvasy(0)`。
+- CI workflow 增加失败诊断：unittest 失败时把末尾 120 行写入 GitHub Step Summary，并把 FAIL/ERROR 行输出为 `::error::` 注解，便于远程定位失败用例。
+
 ## v1.6.6 - 2026-12-25
 
 - 修复 GitHub Actions Windows runner 全量测试失败：`test_ui_layout.py` 原先硬编码开售弹窗高度必须 ≥760px 且无滚动条；但 windows-latest 屏幕高 768，弹窗按屏幕可用高度 `screen_h-80=688` 自适应，属于预期行为。

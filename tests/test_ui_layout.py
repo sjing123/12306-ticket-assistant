@@ -94,7 +94,7 @@ class AppStartupOrderTest(unittest.TestCase):
                 dialog.sale_scroll.canvas.yview_moveto(1.0)
                 dialog.update_idletasks()
                 dialog.update()
-                content_bottom = dialog.sale_scroll.canvasy(0) + viewport_h
+                content_bottom = dialog.sale_scroll.canvas.canvasy(0) + viewport_h
                 self.assertGreaterEqual(content_bottom + 2, dialog.sale_scroll.inner.winfo_reqheight())
             else:
                 self.assertFalse(dialog.sale_scroll.vscroll.winfo_ismapped())
