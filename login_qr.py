@@ -81,15 +81,49 @@ def contact_names(sess: RailSession) -> list[str]:
     return _contact_names(sess)
 
 
-def verify_cookie(cookie: str):
-    """探活 Cookie；返回 (是否登录, 联系人姓名列表)。网络异常向上抛出。"""
+def _refresh_login_ticket(sess: RailSession) -> bool:
+    """用现有 uamtk 刷新登录票据；成功时 sess 的 CookieJar 已收到新 tk/uamtk。"""
+    try:
+        resp = sess.post(
+            AUTH_STATIC_URL, data={"appid": "otn"}, priority="transaction"
+        )
+        body = read_json(resp, "刷新登录票据", require_status=False)
+        newapptk = body.get("newapptk")
+        if str(body.get("result_code")) != "0" or not newapptk:
+            return False
+        resp2 = sess.post(CLIENT_URL, data={"tk": newapptk}, priority="transaction")
+        body2 = read_json(resp2, "确认登录票据", require_status=False)
+        return str(body2.get("result_code")) == "0"
+    except AuthExpired:
+        return False
+
+
+def verify_cookie(cookie: str, *, return_cookie: bool = False):
+    """探活 Cookie；返回 (是否登录, 联系人姓名列表[, 刷新后的 Cookie])。
+
+    若联系人接口提示登录失效，先尝试用 uamtk 刷新登录票据再复查；刷新成功时
+    第三个返回值是包含新 tk/uamtk 的 Cookie 串，供调用方加密持久化。
+    """
     sess = RailSession(cookie, background_interval=1.2, transaction_interval=0.5)
     try:
         sess.bootstrap()
+        names = []
+        logged = False
         try:
             names = _contact_names(sess)
+            logged = True
         except (AuthExpired, BusinessRejected):
-            return False, []
+            try:
+                if _refresh_login_ticket(sess):
+                    names = _contact_names(sess)
+                    logged = True
+            except (AuthExpired, BusinessRejected):
+                logged = False
+        if not logged:
+            return (False, [], cookie) if return_cookie else (False, [])
+        refreshed = sess.cookie_header() or cookie
+        if return_cookie:
+            return True, names, refreshed
         return True, names
     finally:
         sess.close()
@@ -119,18 +153,7 @@ def identify_cookie(cookie: str) -> dict | None:
         except AuthExpired:
             # 旧 Cookie 可能只缺少可刷新的登录票据；先续票据再确认一次。
             try:
-                resp = sess.post(
-                    AUTH_STATIC_URL, data={"appid": "otn"}, priority="transaction"
-                )
-                body = read_json(resp, "刷新登录票据", require_status=False)
-                newapptk = body.get("newapptk")
-                if str(body.get("result_code")) != "0" or not newapptk:
-                    return None
-                resp2 = sess.post(
-                    CLIENT_URL, data={"tk": newapptk}, priority="transaction"
-                )
-                body2 = read_json(resp2, "确认登录票据", require_status=False)
-                if str(body2.get("result_code")) != "0":
+                if not _refresh_login_ticket(sess):
                     return None
                 return _fetch_account_identity(sess)
             except AuthExpired:

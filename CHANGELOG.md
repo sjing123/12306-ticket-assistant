@@ -1,5 +1,13 @@
 # 更新日志
 
+## v1.4.4 - 2026-12-25
+
+- `login_qr.py` 纳入共享模块（个人版 → 公开版由 `tools/dev.py port` 自动同步，不再单独维护）：
+  - 公开版 `verify_cookie(cookie)` 与个人版逻辑一致：联系人接口提示登录失效时先用 uamtk 刷新登录票据并复查一次；默认仍返回 `(是否登录, 联系人列表)` 二元组，公开版不启用后台登录保活。
+  - 新增可选 `return_cookie=True` 返回 `(是否登录, 联系人列表, 刷新后的 Cookie)`；`resolve_account_identity()` 复用 `_refresh_login_ticket()`，减少重复代码。
+- 新增 `tests/test_login_qr_shared.py`（3 项：过期票据刷新并返回新 Cookie、默认调用仍返回二元组、刷新失败返回原 Cookie）。
+- `dev.py port` 共享清单增至 **10 个模块**（无需适配规则，原样同步）。
+
 ## v1.4.3 - 2026-12-25
 
 - 窗口标题与托盘提示带版本号：`12306 选票助手（公开版） v1.4.3`（`APP_TITLE` 从 VERSION 读取），便于区分运行中的旧/新版本；独立互斥体与公开版专属基础标题保持不变。
