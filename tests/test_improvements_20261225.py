@@ -258,6 +258,46 @@ class MinimizedCloseTest(unittest.TestCase):
             except Exception:
                 pass
 
+    def test_close_confirm_visible_after_restoring_iconic_parent(self):
+        """回归：Windows 下父窗口从最小化还原后，transient 确认框会被 Tk 留在 withdrawn。"""
+        import time
+        import tkinter as tk
+        try:
+            root = tk.Tk()
+        except Exception:
+            self.skipTest("Tk display not available")
+        try:
+            root.update()
+            root.iconify()
+            root.update()
+            root.deiconify()
+            root.update_idletasks()
+            from close_confirm import CloseConfirmDialog, ask_close_action
+            seen = {}
+
+            def interact():
+                for widget in root.winfo_children():
+                    if isinstance(widget, CloseConfirmDialog):
+                        seen["state"] = widget.state()
+                        seen["viewable"] = bool(widget.winfo_viewable())
+                        widget.action_buttons["cancel"].invoke()
+                        return
+                root.after(30, interact)
+
+            root.after(120, interact)
+            started = time.monotonic()
+            result = ask_close_action(root, tray_available=True)
+            elapsed = time.monotonic() - started
+            self.assertEqual(result, "cancel")
+            self.assertEqual(seen.get("state"), "normal")
+            self.assertTrue(seen.get("viewable"), "最小化还原后的关闭确认框必须可见")
+            self.assertLess(elapsed, 3.0)
+        finally:
+            try:
+                root.destroy()
+            except Exception:
+                pass
+
 
 if __name__ == "__main__":
     unittest.main()

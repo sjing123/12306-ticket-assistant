@@ -23,7 +23,8 @@ class CloseConfirmDialog(tk.Toplevel):
         self._parent_centered = False
         try:
             if str(app.state()) in ("normal", "zoomed") and app.winfo_viewable():
-                self.transient(app)
+                # 注意：不要调用 transient(app)。Windows 下父窗口刚由最小化还原时，
+                # transient 子窗口会被 Tk 保持为 withdrawn（不可见），grab 后看起来像卡死。
                 self._parent_centered = True
         except Exception:
             pass
