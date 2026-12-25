@@ -95,8 +95,18 @@ class UpdateCheckTest(unittest.TestCase):
 
     def test_fetch_failure_returns_none(self):
         import update_check as uc
-        with patch.object(uc, "_get_json", side_effect=RuntimeError("offline")):
+        with patch.object(uc, "_get_text", side_effect=RuntimeError("offline")), \
+                patch.object(uc, "_get_json", side_effect=RuntimeError("offline")):
             self.assertIsNone(uc.fetch_latest_version())
+
+    def test_raw_version_is_fast_primary_path(self):
+        import update_check as uc
+        with patch.object(uc, "_get_text", return_value="1.6.1\n") as get_text, \
+                patch.object(uc, "_get_json", side_effect=AssertionError("API should not be called")):
+            info = uc.fetch_latest_version(timeout=2.5)
+        self.assertEqual(info["tag"], "v1.6.1")
+        self.assertEqual(info["source"], "raw")
+        self.assertEqual(get_text.call_args.kwargs.get("timeout"), 2.5)
 
 
 class ProfileAndPresaleTest(unittest.TestCase):

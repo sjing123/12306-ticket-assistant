@@ -1428,16 +1428,37 @@ class App(UiBuildMixin, AccountMixin, PreviewMixin, tk.Tk):
             self.state_var.set("正在检查新版本，请稍候…")
             return
         self._update_check_running = True
-        self.state_var.set("正在检查新版本…")
+        self._set_update_button(True)
+        self.state_var.set("正在检查新版本…（通常约 1 秒完成）")
 
         def worker():
-            info = fetch_latest_version(timeout=6.0)
+            try:
+                info = fetch_latest_version(timeout=2.5)
+            except Exception:
+                info = None
             self.events.put(("update_check_done", info))
 
         threading.Thread(target=worker, name="ticket-update-check", daemon=True).start()
 
+    def check_update_now(self) -> None:
+        """界面「检查新版本」按钮入口（主窗口/更多菜单都可随时点）。"""
+        self._check_update_async()
+
+    def _set_update_button(self, checking: bool) -> None:
+        button = self.__dict__.get("update_btn")
+        if button is None:
+            return
+        try:
+            button.configure(
+                state="disabled" if checking else "normal",
+                text="检查中…" if checking else "检查新版本",
+            )
+        except Exception:
+            pass
+
     def _on_update_check_done(self, info) -> None:
         self._update_check_running = False
+        self._set_update_button(False)
         message = build_update_message(info, APP_VERSION, is_public=IS_PUBLIC)
         self.log("检查新版本：" + message.replace("\n", " | "))
         try:
@@ -1446,9 +1467,15 @@ class App(UiBuildMixin, AccountMixin, PreviewMixin, tk.Tk):
             hidden = False
         if hidden and self.__dict__.get("_tray") is not None:
             try:
-                self._tray.notify("检查新版本", message)
-                return
+                if self._tray.notify("检查新版本", message):
+                    return
             except Exception:
+                pass
+        if hidden:
+            try:
+                self.deiconify()
+                self.lift()
+            except tk.TclError:
                 pass
         messagebox.showinfo("检查新版本", message, parent=self)
 

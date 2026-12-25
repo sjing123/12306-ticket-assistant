@@ -384,6 +384,10 @@ class UiBuildMixin:
             right, text="检查登录", command=self.check_login, style="Soft.TButton",
         )
         self.login_btn.pack(side="right", padx=(8, 0))
+        self.update_btn = ttk.Button(
+            right, text="检查新版本", command=self.check_update_now, style="Soft.TButton",
+        )
+        self.update_btn.pack(side="right", padx=(8, 0))
         self.account_chip = tk.Label(
             right, textvariable=self.account_chip_var, bg="#F1F5F9", fg=TEXT_SECONDARY,
             padx=12, pady=6, font=("Microsoft YaHei UI", 9, "bold"),
@@ -394,6 +398,7 @@ class UiBuildMixin:
         self.more_menu.add_command(label="通知设置", command=self.open_notify_settings)
         self.more_menu.add_command(label="官方候补", command=self.open_official_waitlist)
         self.more_menu.add_command(label="待核对订单", command=self.open_order_review)
+        self.more_menu.add_command(label="检查新版本", command=self.check_update_now)
         self.more_btn.configure(menu=self.more_menu)
         self.more_btn.pack(side="right", padx=(8, 0))
         tk.Frame(self.main, bg=BORDER, height=1).pack(fill="x")

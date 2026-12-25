@@ -8,6 +8,7 @@ import urllib.error
 import urllib.request
 
 REPO = "sjing123/12306-ticket-assistant"
+RAW_VERSION_URL = "https://raw.githubusercontent.com/%s/main/VERSION" % REPO
 API_LATEST_RELEASE = "https://api.github.com/repos/%s/releases/latest" % REPO
 API_TAGS = "https://api.github.com/repos/%s/tags?per_page=1" % REPO
 RELEASES_URL = "https://github.com/%s/releases" % REPO
@@ -37,16 +38,35 @@ def _get_json(url: str, timeout: float = 6.0):
     return json.loads(raw)
 
 
-def fetch_latest_version(timeout: float = 6.0) -> dict | None:
+def _get_text(url: str, timeout: float = 2.5) -> str:
+    request = urllib.request.Request(
+        url, headers={"User-Agent": "ticket12306-update-check", "Accept": "*/*"},
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return response.read(4096).decode("utf-8", errors="replace")
+
+
+def fetch_latest_version(timeout: float = 2.5) -> dict | None:
     """返回 {'tag': 'v1.5.0', 'url': ...} 或 None（无 release/tag 或网络失败）。"""
+    # 首选 raw/main/VERSION：CDN 很小、通常 <1 秒，且不受旧 Release/Tag 滞后影响。
     try:
-        data = _get_json(API_LATEST_RELEASE, timeout=timeout)
+        raw = _get_text(RAW_VERSION_URL, timeout=min(float(timeout), 2.5))
+        first_line = next((line.strip() for line in raw.splitlines() if line.strip()), "")
+        if re.fullmatch(r"v?\d+(?:\.\d+){0,2}", first_line):
+            tag = first_line if first_line.startswith("v") else "v" + first_line
+            return {"tag": tag, "url": RELEASES_URL, "name": "main/VERSION", "source": "raw"}
+    except Exception:
+        pass
+    api_timeout = min(1.5, max(0.8, float(timeout)))
+    try:
+        data = _get_json(API_LATEST_RELEASE, timeout=api_timeout)
         if isinstance(data, dict) and (data.get("tag_name") or data.get("name")):
             tag = str(data.get("tag_name") or data.get("name"))
             return {
                 "tag": tag,
                 "url": str(data.get("html_url") or RELEASES_URL),
                 "name": str(data.get("name") or tag),
+                "source": "release",
             }
     except urllib.error.HTTPError as exc:
         if exc.code not in (403, 404):
@@ -54,10 +74,10 @@ def fetch_latest_version(timeout: float = 6.0) -> dict | None:
     except Exception:
         return None
     try:
-        data = _get_json(API_TAGS, timeout=timeout)
+        data = _get_json(API_TAGS, timeout=api_timeout)
         if isinstance(data, list) and data and isinstance(data[0], dict) and data[0].get("name"):
             tag = str(data[0]["name"])
-            return {"tag": tag, "url": RELEASES_URL, "name": tag}
+            return {"tag": tag, "url": RELEASES_URL, "name": tag, "source": "tag"}
     except Exception:
         return None
     return None
