@@ -609,8 +609,14 @@ class AccountMixin:
             self._shutdown()
 
     def _login_keepalive_tick(self):
-        if IS_PUBLIC:
-            # 公开版不启用后台登录保活（单源共享代码，由 profile 关闭）。
+        if not self._presale_keepalive_enabled():
+            # 选项关闭时不探活，但保留定时器以便用户之后勾选开启。
+            try:
+                self._keepalive_after_id = self.after(
+                    LOGIN_KEEPALIVE_INTERVAL_MS, self._login_keepalive_tick,
+                )
+            except tk.TclError:
+                pass
             return
         if self._shutdown_done:
             return

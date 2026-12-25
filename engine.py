@@ -47,6 +47,7 @@ from engine_support import (
 )
 from passenger_guard import PassengerConflictGuard
 from telemetry import get_telemetry, get_version, stable_config_hash
+import run_history
 
 from domain import SEAT_CODE
 
@@ -270,6 +271,10 @@ class AccountRunner(TelemetryMixin):
                         )
                         if outcome is not None and summary:
                             outcome = replace(outcome, battle_report=summary)
+                        if outcome is not None:
+                            run_history.record_outcome(
+                                outcome, summary if isinstance(summary, dict) else None,
+                            )
                     except Exception:
                         pass
             return outcome

@@ -11,6 +11,7 @@ from domain import (
     MODE_BUY, MODE_WATCH, SEAT_CHOICES, SUCCESS_STOP_POLICIES, TRAIN_SORT_CODES, TRAIN_SORT_LABELS,
     TRAIN_TYPE_CODES, TRAIN_TYPE_LABELS,
 )
+from profile_config import IS_PUBLIC
 from ui_dialogs import TimePicker, TimeRangePicker
 from ui_kit import (
     AMBER, AMBER_DARK, AMBER_SOFT, BG, BORDER, Card, GREEN, GREEN_DARK,
@@ -835,6 +836,9 @@ class UiBuildMixin:
             header, text="加载磁盘日志", command=self._load_log_file_tail, style="Small.TButton",
         ).pack(side="right", padx=(6, 0))
         ttk.Button(
+            header, text="复制诊断摘要", command=self.copy_diagnostic_summary, style="Small.TButton",
+        ).pack(side="right", padx=(6, 0))
+        ttk.Button(
             header, text="复制日志", command=self._copy_logs, style="SmallAccent.TButton",
         ).pack(side="right")
         self.log_box = scrolledtext.ScrolledText(
@@ -935,6 +939,21 @@ class UiBuildMixin:
             max_row, text="0 = 不限", bg=SURFACE, fg=MUTED,
             font=("Microsoft YaHei UI", 8),
         ).pack(side="left", padx=(7, 0))
+
+        presale_group = tk.Frame(controls, bg=SURFACE)
+        presale_group.pack(side="left", padx=(22, 0))
+        tk.Label(
+            presale_group, text="开售前保活/预检", bg=SURFACE, fg=TEXT_SECONDARY,
+            font=("Microsoft YaHei UI", 9, "bold"),
+        ).pack(anchor="w")
+        tk.Checkbutton(
+            presale_group,
+            text=("定期探活并刷新票据（公开版默认关闭）" if IS_PUBLIC else "定期探活并刷新票据（默认开启）"),
+            variable=self.presale_keepalive_var, command=self._on_presale_keepalive_toggle,
+            bg=SURFACE, activebackground=SURFACE, fg=TEXT_SECONDARY,
+            selectcolor=SURFACE, highlightthickness=0, bd=0,
+            font=("Microsoft YaHei UI", 8), anchor="w",
+        ).pack(anchor="w", pady=(4, 0))
 
         table_card = Card(self.tab_tasks, padding=(18, 14))
         table_card.pack(fill="both", expand=True)

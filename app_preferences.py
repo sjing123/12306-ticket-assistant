@@ -15,6 +15,7 @@ from domain import (
     TURBO_SALE_MIN_INTERVAL, TripTarget,
 )
 from runtime_paths import app_dir
+from profile_config import IS_PUBLIC
 from station import code_of
 from station_rules import station_choices
 from settings import read_station_aliases_config
@@ -83,6 +84,8 @@ def default_preferences() -> dict:
         "sale_lead_seconds": 20,
         "sale_window_seconds": 180,
         "turbo_sale": True,
+        # 开售前保活/预检：公开版默认关闭（由用户在界面勾选开启）；个人版沿用原有保活，默认开启。
+        "presale_keepalive": not IS_PUBLIC,
         "sale_interval": TURBO_SALE_DEFAULT_INTERVAL,
         "account_targets": {},
     }
@@ -198,6 +201,8 @@ def load_ui_preferences(path: str = PREF_FILE) -> dict:
     else:
         prefs["turbo_sale"] = True
         prefs["sale_interval"] = TURBO_SALE_DEFAULT_INTERVAL
+    if isinstance(raw.get("presale_keepalive"), bool):
+        prefs["presale_keepalive"] = raw["presale_keepalive"]
     account_targets = raw.get("account_targets")
     if isinstance(account_targets, dict):
         prefs["account_targets"] = {

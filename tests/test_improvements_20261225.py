@@ -1,0 +1,163 @@
+# -*- coding: utf-8 -*-
+"""2026-12-25 六项改进：错误建议、运行历史、更新检查、保活开关/公开 profile、托盘回调。"""
+from __future__ import annotations
+
+import os
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from domain import OUTCOME_AUTH, OUTCOME_ORDERED, RunOutcome
+
+
+class ErrorGuidanceTest(unittest.TestCase):
+    def test_common_failures_have_plain_language_next_steps(self):
+        from error_guidance import suggest_next_step
+        cases = [
+            ("登录态已失效，请重新扫码登录", "登录态已失效"),
+            ("429 Too Many Requests", "限流"),
+            ("余票查询：收到 HTML 页面而不是业务 JSON", "验证"),
+            ("账号联系人中没有乘车人：张三", "乘车人信息不匹配"),
+            ("检测到重复乘车人/已有订单", "重复"),
+            ("目标车次尚未起售", "还没起售"),
+            ("当前无余票，仅候补候选", "没有直接余票"),
+            ("Connection timed out", "网络请求失败"),
+        ]
+        for text, needle in cases:
+            with self.subTest(text=text):
+                self.assertIn(needle, suggest_next_step(text))
+        self.assertIn("登录", suggest_next_step("", OUTCOME_AUTH))
+        self.assertEqual(suggest_next_step("", OUTCOME_ORDERED), "")
+
+
+class RunHistoryTest(unittest.TestCase):
+    def test_history_is_trimmed_and_diagnostic_summary_is_desensitized(self):
+        import run_history
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "run_history.json")
+            summary = {
+                "mode": "sale", "sale_at": "2026-12-25 15:15:00",
+                "poll": {"rounds": 5, "queries": 7, "rate_limited": 0, "auth_failures": 0,
+                         "other_errors": 0, "challenges": 0,
+                         "session": {"total": 9, "status_200": 9, "status_429": 0, "errors": 0}},
+                "order": {"hit_train": "G1", "would_hit": True, "attempts": 1, "outcome": "ordered",
+                          "confirm_ms": 125, "wait_order_ms": 1000,
+                          "order_id": "SECRET123", "account": "secret-account"},
+                "last_eligible": 1, "last_waitlist": 0, "first_bookable_sale_offset_ms": 116548.4,
+                "extra_probe_requests": 40, "total_requests": 99,
+                "account_name": "secret-account", "passengers": ["张三"],
+            }
+            outcome = RunOutcome(OUTCOME_ORDERED, message="订单号 SECRET123 已生成")
+            self.assertTrue(run_history.record_outcome(outcome, summary, path=path))
+            raw = open(path, "r", encoding="utf-8").read()
+            self.assertNotIn("SECRET123", raw)
+            self.assertNotIn("secret-account", raw)
+            self.assertNotIn("张三", raw)
+            for minute in range(10):
+                run_history.record_outcome(
+                    RunOutcome(OUTCOME_ORDERED, message="ok %d" % minute),
+                    {"mode": "sale", "order": {"hit_train": "G%d" % minute}}, path=path,
+                )
+            entries = run_history.load_history(path)
+            self.assertEqual(len(entries), run_history.MAX_ENTRIES)
+            self.assertEqual(entries[-1]["order"]["hit_train"], "G9")
+            text = run_history.build_diagnostic_summary(entries)
+            self.assertIn("脱敏诊断摘要", text)
+            self.assertIn("G9", text)
+            self.assertNotIn("SECRET123", text)
+            self.assertNotIn("张三", text)
+
+    def test_history_can_be_disabled_by_env(self):
+        import run_history
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "h.json")
+            with patch.dict(os.environ, {"TICKET12306_RUN_HISTORY": "0"}):
+                self.assertFalse(run_history.record_outcome(RunOutcome(OUTCOME_ORDERED), {}, path=path))
+            self.assertFalse(os.path.exists(path))
+
+
+class UpdateCheckTest(unittest.TestCase):
+    def test_version_parsing_and_update_messages(self):
+        import update_check as uc
+        self.assertEqual(uc.parse_version("v1.5.0"), (1, 5, 0))
+        self.assertTrue(uc.is_newer("v1.6.0", "1.5.0"))
+        self.assertFalse(uc.is_newer("v1.5.0", "1.5.0"))
+        info = {"tag": "v1.6.0", "url": "https://example.test/release"}
+        msg = uc.build_update_message(info, "1.5.0", is_public=True)
+        self.assertIn("发现公开版新版本", msg)
+        self.assertIn("https://example.test/release", msg)
+        self.assertIn("已是最新", uc.build_update_message(info, "1.6.0", is_public=True))
+        personal_msg = uc.build_update_message(info, "1.37.0", is_public=False)
+        self.assertIn("个人版当前版本", personal_msg)
+        self.assertIn("公开仓库最新版本", personal_msg)
+        self.assertIn("检查新版本失败", uc.build_update_message(None, "1.5.0", is_public=True))
+
+    def test_fetch_failure_returns_none(self):
+        import update_check as uc
+        with patch.object(uc, "_get_json", side_effect=RuntimeError("offline")):
+            self.assertIsNone(uc.fetch_latest_version())
+
+
+class ProfileAndPresaleTest(unittest.TestCase):
+    def test_default_presale_keepalive_depends_on_profile(self):
+        from profile_config import IS_PUBLIC
+        from app_preferences import default_preferences, load_ui_preferences, save_ui_preferences
+        prefs = default_preferences()
+        self.assertEqual(prefs["presale_keepalive"], not IS_PUBLIC)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "ui_preferences.json")
+            save_ui_preferences({"presale_keepalive": True}, path)
+            self.assertTrue(load_ui_preferences(path)["presale_keepalive"])
+            save_ui_preferences({"presale_keepalive": False}, path)
+            self.assertFalse(load_ui_preferences(path)["presale_keepalive"])
+
+    def test_presale_keepalive_toggle_helper(self):
+        import app as app_module
+
+        class FakeVar:
+            def __init__(self, value):
+                self.value = value
+
+            def get(self):
+                return self.value
+
+        dummy = object.__new__(app_module.App)
+        dummy.__dict__["presale_keepalive_var"] = FakeVar(False)
+        self.assertFalse(app_module.App._presale_keepalive_enabled(dummy))
+        dummy.__dict__["presale_keepalive_var"] = FakeVar(True)
+        self.assertTrue(app_module.App._presale_keepalive_enabled(dummy))
+
+    def test_public_profile_forces_telemetry_off(self):
+        from profile_config import IS_PUBLIC
+        import telemetry
+        if not IS_PUBLIC:
+            self.skipTest("仅公开 profile 强制关闭遥测")
+        with tempfile.TemporaryDirectory() as tmp:
+            target = os.path.join(tmp, "telemetry")
+            telemetry.configure_telemetry(target)
+            self.assertIsNone(telemetry.get_telemetry())
+            self.assertFalse(os.path.exists(target))
+
+
+class TrayCallbacksTest(unittest.TestCase):
+    def test_new_tray_callbacks_are_optional_and_forwarded(self):
+        from tray_support import SystemTray
+        events = []
+        tray = SystemTray(
+            on_show=lambda: events.append("show"), on_exit=lambda: events.append("exit"),
+            on_restart=lambda: events.append("restart"),
+            on_check_update=lambda: events.append("update"),
+        )
+        tray._handle_show()
+        tray._handle_check_update()
+        tray._handle_restart()
+        tray._handle_exit()
+        self.assertEqual(events, ["show", "update", "restart", "exit"])
+        legacy = SystemTray(on_show=lambda: None, on_exit=lambda: None)
+        legacy._handle_show()
+        legacy._handle_exit()
+        self.assertIsNone(legacy._on_restart)
+
+
+if __name__ == "__main__":
+    unittest.main()

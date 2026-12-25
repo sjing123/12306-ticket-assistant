@@ -6,6 +6,7 @@ import tkinter as tk
 from tkinter import ttk
 
 from battle_report import build_battle_report
+from error_guidance import suggest_next_step
 from ui_kit import (
     AMBER_DARK, AMBER_SOFT, BG, Card, DialogHeader, GREEN_DARK, GREEN_SOFT,
     MUTED, RED_DARK, RED_SOFT, SURFACE, TEXT,
@@ -62,6 +63,27 @@ class ResultCardDialog(tk.Toplevel):
                     wraplength=690, font=("Microsoft YaHei UI", 9),
                 ).pack(fill="x", pady=1)
 
+        guidance = []
+        for job, outcome in pairs:
+            tip = suggest_next_step(
+                str(getattr(outcome, "message", "") or ""),
+                str(getattr(outcome, "kind", "") or ""),
+                mode=str(getattr(job, "mode", "") or ""),
+            )
+            if tip and tip not in guidance:
+                guidance.append(tip)
+        self.guidance = guidance
+        if guidance:
+            tk.Label(
+                body, text="下一步怎么办", bg=SURFACE, fg=MUTED, anchor="w",
+                font=("Microsoft YaHei UI", 9, "bold"),
+            ).pack(anchor="w", pady=(12, 4))
+            for tip in guidance:
+                tk.Label(
+                    body, text="• " + tip, bg=SURFACE, fg=TEXT, anchor="w", justify="left",
+                    wraplength=690, font=("Microsoft YaHei UI", 9),
+                ).pack(fill="x", pady=1)
+
         self.action_buttons = {}
         if self.summary.get("can_retry"):
             action_row = tk.Frame(body, bg=SURFACE)
@@ -80,10 +102,14 @@ class ResultCardDialog(tk.Toplevel):
             footer, text="查看运行日志", style="Soft.TButton",
             command=lambda: (self.app._show_page("log"), self.destroy()),
         ).pack(side="left")
+        ttk.Button(
+            footer, text="复制诊断摘要", style="Soft.TButton",
+            command=self._copy_diagnostic,
+        ).pack(side="left", padx=(6, 0))
         ttk.Button(footer, text="关闭", command=self.destroy, style="Ghost.TButton").pack(side="right")
         self.bind("<Escape>", lambda event: self.destroy())
         self.update_idletasks()
-        lines = len(self.summary.get("lines", [])) + len(actions)
+        lines = len(self.summary.get("lines", [])) + len(actions) + len(guidance)
         height = min(780, max(430, 330 + lines * 22))
         self.geometry("800x%d" % height)
         self.minsize(680, 430)
@@ -100,3 +126,9 @@ class ResultCardDialog(tk.Toplevel):
 
     def _open_waitlist(self):
         self.app.open_official_waitlist()
+
+    def _copy_diagnostic(self):
+        try:
+            self.app.copy_diagnostic_summary()
+        except Exception:
+            pass

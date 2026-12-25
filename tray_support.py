@@ -8,9 +8,14 @@ TRAY_TITLE = "12306 选票助手"
 
 
 class SystemTray:
-    def __init__(self, on_show, on_exit, title: str = TRAY_TITLE, name: str = "ticket12306"):
+    def __init__(
+        self, on_show, on_exit, title: str = TRAY_TITLE, name: str = "ticket12306",
+        on_restart=None, on_check_update=None,
+    ):
         self._on_show = on_show
         self._on_exit = on_exit
+        self._on_restart = on_restart
+        self._on_check_update = on_check_update
         self.title = str(title)
         self.name = str(name)
         self._icon = None
@@ -45,10 +50,13 @@ class SystemTray:
             return False
         try:
             image = self._make_image()
-            menu = pystray.Menu(
-                pystray.MenuItem("显示主窗口", self._handle_show, default=True),
-                pystray.MenuItem("退出程序", self._handle_exit),
-            )
+            items = [pystray.MenuItem("显示主窗口", self._handle_show, default=True)]
+            if callable(self._on_check_update):
+                items.append(pystray.MenuItem("检查新版本", self._handle_check_update))
+            if callable(self._on_restart):
+                items.append(pystray.MenuItem("退出并重启更新", self._handle_restart))
+            items.append(pystray.MenuItem("退出程序", self._handle_exit))
+            menu = pystray.Menu(*items)
             icon = pystray.Icon(self.name, image, self.title, menu)
             self._icon = icon
             if hasattr(icon, "run_detached"):
@@ -74,6 +82,18 @@ class SystemTray:
     def _handle_exit(self, *_args) -> None:
         try:
             self._on_exit()
+        except Exception:
+            pass
+
+    def _handle_restart(self, *_args) -> None:
+        try:
+            self._on_restart()
+        except Exception:
+            pass
+
+    def _handle_check_update(self, *_args) -> None:
+        try:
+            self._on_check_update()
         except Exception:
             pass
 

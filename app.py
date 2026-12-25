@@ -9,6 +9,8 @@ import json
 import os
 import queue
 import re
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -36,6 +38,9 @@ from background_tasks import (
 )
 from battle_report import build_battle_report, suggest_relaxations
 from close_confirm import ask_close_action
+from error_guidance import suggest_next_step
+import run_history
+from update_check import build_update_message, fetch_latest_version
 from scenario_store import (
     load_scenarios, make_scenario, save_scenarios, scenario_sale_datetime, scenario_sale_key,
 )
@@ -199,6 +204,8 @@ class App(UiBuildMixin, AccountMixin, PreviewMixin, tk.Tk):
         self._force_exit = False
         self._tray_hint_shown = False
         self._tray_exit_requested = False
+        self._restart_on_exit = False
+        self._update_check_running = False
         self._remaining = 0
         self._qr_dialog: QrDialog | None = None
         self._account_dialog: AccountManagerDialog | None = None
@@ -237,6 +244,9 @@ class App(UiBuildMixin, AccountMixin, PreviewMixin, tk.Tk):
             )
         )
         self.max_orders_var = tk.StringVar(value=str(self.prefs.get("max_orders", 0)))
+        self.presale_keepalive_var = tk.BooleanVar(
+            value=bool(self.prefs.get("presale_keepalive", not IS_PUBLIC))
+        )
         self.login_var = tk.StringVar(value="登录态：未检查")
         self.state_var = tk.StringVar(value="就绪：设置选票条件后，可先查询可选票")
         self.page_title_var = tk.StringVar(value="行程与车次")
@@ -647,6 +657,8 @@ class App(UiBuildMixin, AccountMixin, PreviewMixin, tk.Tk):
                     self._on_login_check_done(payload)
                 elif kind == "keepalive_done":
                     self._on_keepalive_done(payload)
+                elif kind == "update_check_done":
+                    self._on_update_check_done(payload)
                 elif kind == "notify_test_done":
                     self._on_notify_test_done(payload)
                 elif kind == "candidate_checkup_done":
@@ -778,6 +790,33 @@ class App(UiBuildMixin, AccountMixin, PreviewMixin, tk.Tk):
 
 
 
+    def _presale_keepalive_enabled(self) -> bool:
+        """开售前保活/预检开关：公开版默认关闭，个人版默认开启（由偏好记忆）。"""
+        var = self.__dict__.get("presale_keepalive_var")
+        if var is not None:
+            try:
+                return bool(var.get())
+            except Exception:
+                pass
+        return not IS_PUBLIC
+
+    def _on_presale_keepalive_toggle(self) -> None:
+        self._save_preferences()
+        try:
+            if self._keepalive_after_id is not None:
+                self.after_cancel(self._keepalive_after_id)
+                self._keepalive_after_id = None
+        except Exception:
+            pass
+        enabled = self._presale_keepalive_enabled()
+        if enabled:
+            self._login_keepalive_tick()
+            self.log("已开启开售前保活/预检：空闲时每 15 分钟探活并刷新登录票据")
+            self.state_var.set("开售前保活/预检已开启")
+        else:
+            self.log("已关闭开售前保活/预检：不会后台探活；开售前建议手动点「检查登录」")
+            self.state_var.set("开售前保活/预检已关闭")
+
     def _verify_and_persist_account(self, name: str, cookie: str):
         """探活并在票据刷新时加密保存最新 Cookie；返回 (有效, 联系人, 是否刷新保存)。"""
         try:
@@ -791,7 +830,9 @@ class App(UiBuildMixin, AccountMixin, PreviewMixin, tk.Tk):
             logged, names = result
             new_cookie = cookie
         changed = False
-        if logged and not IS_PUBLIC and new_cookie and new_cookie != cookie:
+        guard = getattr(self, "_presale_keepalive_enabled", None)
+        keepalive_enabled = guard() if callable(guard) else (not IS_PUBLIC)
+        if logged and keepalive_enabled and new_cookie and new_cookie != cookie:
             try:
                 save_account_cookie(
                     name, new_cookie, identity=read_account_identity(name),
@@ -876,6 +917,7 @@ class App(UiBuildMixin, AccountMixin, PreviewMixin, tk.Tk):
             "stop_on_success": success_policy != SUCCESS_STOP_NONE,
             "success_policy": success_policy,
             "max_orders": max_orders,
+            "presale_keepalive": bool(self.presale_keepalive_var.get()),
             "sale_date": str(self.sale_cfg.get("sale_date", "") or ""),
             "sale_time": self.sale_cfg["sale_time"],
             "presale_days": int(self.sale_cfg["presale_days"]),
@@ -959,6 +1001,9 @@ class App(UiBuildMixin, AccountMixin, PreviewMixin, tk.Tk):
         time_mode = snapshot.get("time_mode")
         if time_mode in ("exact", "range"):
             self.time_mode_var.set(time_mode)
+        presale_keepalive = snapshot.get("presale_keepalive")
+        if isinstance(presale_keepalive, bool) and hasattr(self, "presale_keepalive_var"):
+            self.presale_keepalive_var.set(presale_keepalive)
         for key, attr in (
             ("depart_enabled", "depart_enabled_var"),
             ("arrive_enabled", "arrive_enabled_var"),
@@ -1297,6 +1342,8 @@ class App(UiBuildMixin, AccountMixin, PreviewMixin, tk.Tk):
                 tray = SystemTray(
                     on_show=lambda: self.events.put(("tray_action", "show")),
                     on_exit=lambda: self.events.put(("tray_action", "exit")),
+                    on_restart=lambda: self.events.put(("tray_action", "restart")),
+                    on_check_update=lambda: self.events.put(("tray_action", "check_update")),
                     title=APP_TITLE,
                     name=APP_TRAY_NAME,
                 )
@@ -1345,6 +1392,80 @@ class App(UiBuildMixin, AccountMixin, PreviewMixin, tk.Tk):
             except tk.TclError:
                 pass
             self._on_close()
+            return
+        if action == "restart":
+            self._request_restart()
+            return
+        if action == "check_update":
+            self._check_update_async()
+
+    def _request_restart(self) -> bool:
+        """托盘「退出并重启更新」：优雅关闭当前实例，main() 释放单实例锁后启动新进程。"""
+        if self._competition is not None and self._competition.is_alive():
+            if self._competition.in_critical_section():
+                messagebox.showwarning(
+                    "订单处理中", "确认占座或订单核对正在进行，请等待结果明确后再重启。", parent=self,
+                )
+                return False
+            if not messagebox.askyesno("退出并重启", "任务仍在查询阶段，停止并重启程序？", parent=self):
+                return False
+            self._restart_on_exit = True
+            self._close_when_done = True
+            self.state_var.set("当前任务停止后自动重启…")
+            self.stop()
+            return True
+        if self._checking_login or self._previewing:
+            self._restart_on_exit = True
+            self._close_when_done = True
+            self.state_var.set("当前检查结束后自动重启…")
+            return True
+        self._restart_on_exit = True
+        self._shutdown()
+        return True
+
+    def _check_update_async(self) -> None:
+        if self.__dict__.get("_update_check_running"):
+            self.state_var.set("正在检查新版本，请稍候…")
+            return
+        self._update_check_running = True
+        self.state_var.set("正在检查新版本…")
+
+        def worker():
+            info = fetch_latest_version(timeout=6.0)
+            self.events.put(("update_check_done", info))
+
+        threading.Thread(target=worker, name="ticket-update-check", daemon=True).start()
+
+    def _on_update_check_done(self, info) -> None:
+        self._update_check_running = False
+        message = build_update_message(info, APP_VERSION, is_public=IS_PUBLIC)
+        self.log("检查新版本：" + message.replace("\n", " | "))
+        try:
+            hidden = self.state() == "withdrawn"
+        except Exception:
+            hidden = False
+        if hidden and self.__dict__.get("_tray") is not None:
+            try:
+                self._tray.notify("检查新版本", message)
+                return
+            except Exception:
+                pass
+        messagebox.showinfo("检查新版本", message, parent=self)
+
+    def copy_diagnostic_summary(self) -> bool:
+        """复制最近几轮脱敏战报摘要到剪贴板（无账号/乘车人/Cookie/订单号）。"""
+        try:
+            text = run_history.build_diagnostic_summary()
+            entries = run_history.load_history()
+            self.clipboard_clear()
+            self.clipboard_append(text)
+            self.update_idletasks()
+            self.state_var.set("已复制脱敏诊断摘要（最近 %d 条运行记录）" % len(entries))
+            self.log("已复制脱敏诊断摘要：最近 %d 条运行记录（不含账号/乘车人/Cookie/订单号）" % len(entries))
+            return True
+        except Exception as exc:
+            self.log("复制诊断摘要失败：%s" % redact_text(str(exc)))
+            return False
 
     # ---------------- 可选票预览 ----------------
 
@@ -1611,14 +1732,16 @@ class App(UiBuildMixin, AccountMixin, PreviewMixin, tk.Tk):
         if row is None:
             return
         row["status"] = str(state)
-        row["detail"] = str(detail or "")
+        raw_detail = str(detail or "")
+        row["detail"] = raw_detail
+        row["guidance"] = suggest_next_step(raw_detail)
         current = self.task_tree.item(job_id, "values")
         if current:
             values = list(current)
             while len(values) < 7:
                 values.append("")
             values[4] = row["status"]
-            values[5] = row["detail"][:180]
+            values[5] = (row.get("guidance") or row["detail"])[:180]
             values[6] = time.strftime("%H:%M:%S")
             tag = self._task_row_tag(row["status"])
             self.task_tree.item(job_id, values=values, tags=(tag,) if tag else ())
@@ -1784,6 +1907,13 @@ class App(UiBuildMixin, AccountMixin, PreviewMixin, tk.Tk):
         elif linked_reason and outcome.kind == OUTCOME_STOPPED:
             self._on_task_status((job.job_id, "已停止", linked_reason))
             self.log("账号「%s」已按同行人防重规则停止" % job.account_name)
+        else:
+            tip = suggest_next_step(
+                str(getattr(outcome, "message", "") or ""), str(getattr(outcome, "kind", "") or ""),
+                mode=str(getattr(job, "mode", "") or ""),
+            )
+            if tip:
+                self.state_var.set(tip)
         if self._remaining == 0:
             self._finish_run()
 
@@ -2172,6 +2302,34 @@ from ui_dialogs import (  # noqa: E402,F401
 from scenario_dialog import ScenarioDialog  # noqa: E402,F401
 
 
+def _spawn_restart():
+    """释放单实例锁后启动一个新的程序进程（托盘「退出并重启更新」）。"""
+    entry = ""
+    try:
+        argv0 = os.path.abspath(sys.argv[0]) if sys.argv and sys.argv[0] else ""
+        if argv0.lower().endswith((".py", ".pyw")) and os.path.isfile(argv0):
+            entry = argv0
+    except Exception:
+        entry = ""
+    if not entry:
+        candidate = os.path.join(HERE, "启动抢票.pyw")
+        entry = candidate if os.path.isfile(candidate) else os.path.join(HERE, "app.py")
+    command = [sys.executable, entry]
+    kwargs = {"cwd": HERE, "close_fds": True}
+    if sys.platform.startswith("win"):
+        kwargs["creationflags"] = (
+            getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        )
+    else:
+        kwargs["start_new_session"] = True
+    try:
+        subprocess.Popen(command, **kwargs)
+        return True
+    except Exception:
+        return False
+
+
 def main():
     import traceback
     lock = SingleInstanceLock()
@@ -2179,8 +2337,11 @@ def main():
         # 已有实例在运行：只唤起原窗口，本进程直接退出，避免两个引擎同时抢票。
         activate_existing_window()
         return
+    app = None
+    restart = False
     try:
-        App().mainloop()
+        app = App()
+        app.mainloop()
     except Exception:
         tb = traceback.format_exc()
         _crash_report(tb)
@@ -2190,7 +2351,10 @@ def main():
             pass
         raise
     finally:
+        restart = (app is not None and getattr(app, "_restart_on_exit", False) is True)
         lock.release()
+    if restart:
+        _spawn_restart()
 
 
 if __name__ == "__main__":
