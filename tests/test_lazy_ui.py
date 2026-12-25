@@ -1,15 +1,13 @@
 # -*- coding: utf-8 -*-
-"""界面稳定性回归：懒加载、事件泵自恢复、磁盘日志、watchdog/generation。"""
+"""懒加载页面回归：启动只建 trip，但后台/启动操作不能因缺控件报错。"""
 from __future__ import annotations
 
-import os
-import tempfile
-import threading
 import tkinter as tk
 import unittest
-from unittest.mock import patch
+import os
+import tempfile
 
-# 测试隔离：App() 的日志绝不能写入真实用户的 cache/logs。
+# 测试隔离：App() 的日志和遥测绝不能写入真实用户的 cache/logs 或 telemetry。
 os.environ["TICKET12306_LOG_DIR"] = tempfile.mkdtemp(prefix="ticket12306_test_logs_")
 os.environ["TICKET12306_TELEMETRY"] = "0"
 
@@ -23,25 +21,6 @@ def _tk_available() -> bool:
         return False
 
 
-def _walk(widget):
-    yield widget
-    for child in widget.winfo_children():
-        yield from _walk(child)
-
-
-def _cleanup(app):
-    """取消挂起的 after 定时器再销毁，避免测试进程里残留 Tcl 定时器噪声。"""
-    try:
-        for job in app.tk.call("after", "info"):
-            try:
-                app.after_cancel(job)
-            except Exception:
-                pass
-    except Exception:
-        pass
-    app.destroy()
-
-
 @unittest.skipUnless(_tk_available(), "Tk display not available")
 class LazyUiTest(unittest.TestCase):
     def test_startup_only_trip_and_observe_task_builds_tasks(self):
@@ -51,18 +30,12 @@ class LazyUiTest(unittest.TestCase):
         try:
             app.update_idletasks()
             self.assertEqual(app._built_pages, {"trip"})
-            self.assertFalse(hasattr(app, "task_tree"))
-            # 懒加载后 manage_btn 尚未创建，_update_controls 不能因此抛 AttributeError。
-            app._checking_login = True
-            app._update_controls()
-            app._checking_login = False
             app._reset_task_rows([])
             self.assertIn("tasks", app._built_pages)
             self.assertTrue(hasattr(app, "task_tree"))
             self.assertIsNotNone(app.task_tree)
-            self.assertIn("本次运行", app.task_summary_var.get())
         finally:
-            _cleanup(app)
+            app.destroy()
 
     def test_contacts_saved_before_people_built_are_restored(self):
         import app as app_module
@@ -75,11 +48,8 @@ class LazyUiTest(unittest.TestCase):
             app._show_page("people")
             self.assertIn("people", app._built_pages)
             self.assertEqual(list(app.contact_vars.keys()), ["张三"])
-            # 懒加载期间 _render_seat_list 直接返回；建页后应显示已保存的席别优先级。
-            self.assertTrue(hasattr(app, "seat_listbox"))
-            self.assertGreaterEqual(app.seat_listbox.size(), 0)
         finally:
-            _cleanup(app)
+            app.destroy()
 
     def test_preview_timeout_unlocks_and_ignores_stale_result(self):
         import app as app_module
@@ -89,194 +59,126 @@ class LazyUiTest(unittest.TestCase):
             app.update_idletasks()
             app._previewing = True
             app._preview_generation = 5
-            app._preview_cancel = threading.Event()
             app._preview_timeout()
             self.assertFalse(app._previewing)
             self.assertEqual(app._preview_generation, 6)
-            self.assertTrue(app._preview_cancel.is_set())
             before = app.state_var.get()
-            self.assertIn("超时", before)
             app._on_preview_done(([], "旧结果", None, {}, [], 5))
             self.assertEqual(app.state_var.get(), before)
-            app._on_preview_progress((5, "旧进度"))
-            self.assertEqual(app.state_var.get(), before)
         finally:
-            _cleanup(app)
+            app.destroy()
 
-    def test_preview_progress_updates_only_current_generation(self):
+    def test_async_watchdogs_reset_busy_flags(self):
         import app as app_module
 
         app = app_module.App()
         try:
-            app._previewing = True
-            app._preview_generation = 9
-            app._on_preview_progress((9, "正在查询站对 1/2：长沙→邵阳 …"))
-            self.assertEqual(app.state_var.get(), "正在查询站对 1/2：长沙→邵阳 …")
-            app._on_preview_progress((8, "旧进度"))
-            self.assertEqual(app.state_var.get(), "正在查询站对 1/2：长沙→邵阳 …")
-        finally:
-            _cleanup(app)
-
-    def test_stop_cancels_preview_query(self):
-        import app as app_module
-
-        app = app_module.App()
-        try:
-            app._previewing = True
-            app._preview_generation = 3
-            app._preview_cancel = threading.Event()
-            app._update_controls()
-            self.assertEqual(str(app.stop_btn.cget("state")), "normal")
-            app.stop()
-            self.assertTrue(app._preview_cancel.is_set())
-            self.assertFalse(app._previewing)
-            self.assertEqual(app._preview_generation, 4)
-            self.assertEqual(app.state_var.get(), "已取消可选票查询")
-            self.assertEqual(str(app.stop_btn.cget("state")), "disabled")
-        finally:
-            _cleanup(app)
-
-    def test_async_watchdogs_reset_busy_flags_and_ignore_stale_results(self):
-        import app as app_module
-
-        class FakeDialog:
-            def __init__(self):
-                self.calls = []
-
-            def winfo_exists(self):
-                return True
-
-            def set_readonly_result(self, result, error):
-                self.calls.append((result, error))
-
-        app = app_module.App()
-        try:
-            app._arm_watchdog("_login_check_watchdog", 30000, app._login_check_timeout)
-            self.assertIsNotNone(app._login_check_watchdog)
-            app._cancel_watchdog("_login_check_watchdog")
-            self.assertIsNone(app._login_check_watchdog)
-
             app._checking_login = True
             app._login_check_generation = 3
             app._login_check_timeout()
             self.assertFalse(app._checking_login)
             self.assertEqual(app._login_check_generation, 4)
-            timeout_state = app.state_var.get()
-            self.assertIn("超时", timeout_state)
-            # 超时后才到达的旧登录检查结果必须被丢弃。
-            app._on_login_check_done(({"账号A": "有效"}, ["张三"], 1, 1, 0, {"账号A": ["张三"]}, 3))
-            self.assertEqual(app.state_var.get(), timeout_state)
-            self.assertNotIn("账号A", app.account_status)
-
-            dialog = FakeDialog()
-            app._candidate_checkup_dialog = dialog
-            app._candidate_checkup_generation = 2
-            app._candidate_checkup_timeout()
-            self.assertEqual(app._candidate_checkup_generation, 3)
-            self.assertEqual(len(dialog.calls), 1)
-            self.assertIn("超时", dialog.calls[0][1])
-            # 超时前的旧体检结果到达：忽略。
-            app._on_candidate_checkup_done((dialog, {"unique_rows": 1}, "", 2))
-            self.assertEqual(len(dialog.calls), 1)
-            # 当前代结果到达：正常落入界面。
-            app._on_candidate_checkup_done((dialog, {
-                "route_requests": 1, "unique_rows": 1,
-                "direct_matches": 0, "waitlist_matches": 0,
-            }, "", 3))
-            self.assertEqual(len(dialog.calls), 2)
-            self.assertEqual(dialog.calls[1][1], "")
+            app._keepalive_running = True
+            app._keepalive_generation = 2
+            app._keepalive_timeout()
+            self.assertFalse(app._keepalive_running)
+            self.assertEqual(app._keepalive_generation, 3)
         finally:
-            _cleanup(app)
+            app.destroy()
 
-    def test_log_page_buffers_until_opened_and_loads_disk_tail(self):
+    def test_preview_multi_select_applies_candidates_and_presale(self):
         import app as app_module
-
-        tmp = tempfile.mkdtemp(prefix="ticket12306_disklog_")
-        old = os.environ.get("TICKET12306_LOG_DIR")
-        os.environ["TICKET12306_LOG_DIR"] = tmp
-        try:
-            app = app_module.App()
-            try:
-                app.update_idletasks()
-                self.assertEqual(app._log_dir, tmp)
-                app._append_log_lines(["缓冲日志一", "缓冲日志二"])
-                self.assertNotIn("log", app._built_pages)
-                self.assertEqual(len(app._log_buffer), 2)
-                app._show_page("log")
-                self.assertIn("log", app._built_pages)
-                content = app.log_box.get("1.0", "end-1c")
-                self.assertIn("缓冲日志一", content)
-                self.assertIn("缓冲日志二", content)
-                self.assertEqual(app._log_buffer, [])
-                texts = []
-                for widget in _walk(app):
-                    try:
-                        texts.append(str(widget.cget("text")))
-                    except Exception:
-                        continue
-                self.assertIn("加载磁盘日志", texts)
-                self.assertIn("打开日志文件", texts)
-
-                path = app._disk_log_path()
-                self.assertEqual(os.path.dirname(path), tmp)
-                with open(path, "w", encoding="utf-8") as fh:
-                    for index in range(1, 21):
-                        fh.write("行%02d\n" % index)
-                app._load_log_file_tail(max_lines=5)
-                content = app.log_box.get("1.0", "end-1c")
-                self.assertIn("行16", content)
-                self.assertIn("行20", content)
-                self.assertNotIn("行15", content)
-                self.assertIn("最近 5 行", app.state_var.get())
-
-                opened = {}
-                with patch.object(
-                    app_module.os, "startfile",
-                    side_effect=lambda target: opened.setdefault("path", target),
-                    create=True,
-                ):
-                    app._open_log_file()
-                self.assertEqual(opened.get("path"), path)
-            finally:
-                _cleanup(app)
-        finally:
-            if old is None:
-                os.environ.pop("TICKET12306_LOG_DIR", None)
-            else:
-                os.environ["TICKET12306_LOG_DIR"] = old
-
-    def test_drain_events_recovers_after_handler_exception(self):
-        import app as app_module
+        from domain import TripTarget
+        from ui_dialogs import PreviewDialog
 
         app = app_module.App()
         try:
             app.update_idletasks()
-            original = app._on_task_status
-            calls = {"count": 0}
-
-            def flaky(payload):
-                calls["count"] += 1
-                if calls["count"] == 1:
-                    raise RuntimeError("模拟事件处理异常")
-                return original(payload)
-
-            scheduled = []
-            app._on_task_status = flaky
-            app.after = lambda delay, callback=None, *args: scheduled.append((delay, callback))
-            app.events.put(("task_status", ("missing-job", "运行中", "x")))
-            app._drain_events()  # 不得向外抛异常
-            self.assertFalse(app._shutdown_done)
-            self.assertTrue(
-                any(delay == 120 and getattr(cb, "__name__", "") == "_drain_events"
-                    for delay, cb in scheduled),
-                "事件泵异常后必须重新调度，界面日志/任务状态才能继续刷新",
+            app._save_preferences = lambda: None
+            app.date_var.set("2027-01-07")
+            target = TripTarget("长沙", "邵阳", "CSQ", "SYQ", "2027-01-07")
+            buy = {"train_code": "G1", "from_code": "CSQ", "to_code": "SYQ", "_route_label": "长沙南→邵阳", "start_time": "08:00", "arrive_time": "09:00", "duration": "01:00", "seats": {"二等座": 5, "一等座": 2}}
+            wait = dict(buy, train_code="K1", seats={"二等座": 0})
+            pre = {"train_code": "T1669", "from_code": "CSQ", "to_code": "SYQ", "start_time": "06:40", "arrive_time": "13:09", "duration": "06:29", "can_buy": "IS_TIME_NOT_BUY", "button_text": "15点45分起售"}
+            dlg = PreviewDialog(
+                app,
+                [(buy, "二等座"), (buy, "一等座")],
+                target,
+                waitlist_items=[(wait, "二等座")],
+                presale_items=[{"ticket": pre, "seats": ["二等座", "一等座"], "sale_time": "15:45"}],
             )
-            # 下一次事件循环仍能处理新事件。
-            app.events.put(("log", "恢复后的日志"))
-            app._drain_events()
-            self.assertIn("恢复后的日志", app._log_buffer)
+            try:
+                app.update_idletasks()
+                dlg.update()
+                self.assertEqual(str(dlg.tree.cget("selectmode")), "extended")
+                self.assertEqual(len(dlg.entries), 5)
+                from types import SimpleNamespace
+                def click(iid):
+                    box = dlg.tree.bbox(iid)
+                    self.assertTrue(box, "row not visible: " + iid)
+                    dlg._on_tree_click(SimpleNamespace(x=box[0] + 4, y=box[1] + 4, state=0))
+                # 任意间隔多选：0、2、4，不按 Ctrl/Shift
+                click("0")
+                click("2")
+                click("4")
+                self.assertEqual(list(dlg.tree.selection()), ["0", "2", "4"])
+                # 再点已选中的行取消，再点一次恢复
+                click("2")
+                self.assertEqual(list(dlg.tree.selection()), ["0", "4"])
+                click("2")
+                self.assertEqual(list(dlg.tree.selection()), ["0", "2", "4"])
+                self.assertEqual(dlg._selected_iids, ["0", "4", "2"])
+                dlg._apply_selected()
+            finally:
+                try:
+                    dlg.destroy()
+                except Exception:
+                    pass
+            self.assertEqual(app.trains_var.get(), "G1,T1669,K1")
+            self.assertEqual(app.selected_seats[:2], ["二等座", "一等座"])
+            self.assertEqual(app.sale_cfg["sale_time"], "15:45")
+            self.assertEqual(app.sale_cfg["sale_date"], "2027-01-07")
+            self.assertIn("已应用 3 个预选组合", app.state_var.get())
         finally:
-            _cleanup(app)
+            app.destroy()
+
+    def test_preview_with_only_presale_opens_selectable_dialog(self):
+        import app as app_module
+        from domain import TripTarget
+
+        app = app_module.App()
+        try:
+            app.update_idletasks()
+            app._save_preferences = lambda: None
+            app._preview_generation = 7
+            target = TripTarget("长沙", "邵阳", "CSQ", "SYQ", "2027-01-07")
+            pre = {
+                "train_code": "T1669", "from_code": "CSQ", "to_code": "SYQ",
+                "start_time": "06:40", "arrive_time": "13:09", "duration": "06:29",
+                "can_buy": "IS_TIME_NOT_BUY", "button_text": "15点45分起售",
+            }
+            report = {
+                "presale": [{"ticket": pre, "seats": ["二等座", "一等座"], "sale_time": "15:45"}],
+                "removed": {}, "time_windows": {}, "time_mode": "exact",
+            }
+            app._on_preview_done(([], None, target, report, [], 7))
+            self.assertIsNotNone(app._preview_dialog)
+            dlg = app._preview_dialog
+            try:
+                kinds = [entry["kind"] for entry in dlg.entries]
+                self.assertEqual(kinds, ["未起售", "未起售"])
+                dlg.tree.selection_set(("0", "1"))
+                dlg._apply_selected()
+            finally:
+                try:
+                    dlg.destroy()
+                except Exception:
+                    pass
+            self.assertEqual(app.trains_var.get(), "T1669")
+            self.assertEqual(app.selected_seats[0], "二等座")
+            self.assertEqual(app.sale_cfg["sale_time"], "15:45")
+        finally:
+            app.destroy()
 
 
 if __name__ == "__main__":

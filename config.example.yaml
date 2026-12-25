@@ -74,7 +74,10 @@ runtime:
   order_deadline: 45.0  # 从下单开始到发出确认占座请求前的预算（秒）
   order_wait_timeout: 120.0
   max_backoff: 120.0    # 限流/网络错误时的最大退避（秒）
-  sale_interval: 3.0    # 开售冲刺查票间隔（秒），最低3秒；遇限流仍自动退避
+  # 极速开售（无限制模式，仅开售抢票生效；普通购买/监控仍保持上面的低速节奏）：
+  turbo_sale: true      # true=取消开售窗口内的 3 秒/2.4 秒下限；false=回到标准保守节奏
+  sale_interval: 0.3    # 极速模式最低 0.1 秒；turbo_sale=false 时最低 3 秒；遇限流仍自动退避
+  turbo_transaction_gap: 0.05  # 极速模式下单链路各步间隔（0.03–0.3 秒；标准模式用 transaction_gap）
   sale_lead_seconds: 20 # 开售前多少秒进入待命并开始查票
   sale_window_seconds: 180 # 开售冲刺持续多少秒，之后继续常规监控捡漏
   notify:

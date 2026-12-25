@@ -197,8 +197,7 @@ class ScenarioAppTest(unittest.TestCase):
             app.account_status = {"账号A": "有效"}
             app.account_contacts = {"账号A": ["张三"]}
             self.assertEqual(app._run_scheduled_scenarios(now=epoch - 30), "返校")
-            # 公共版没有开售只读观测模式：只读预约映射为常规监控 MODE_WATCH（不下单）。
-            self.assertEqual(app.start.call_args.args[0], "watch")
+            self.assertEqual(app.start.call_args.args[0], "observe")
         finally:
             _cleanup(app)
         app2, record2 = self._scheduled_app("sale")
@@ -342,7 +341,7 @@ class ScenarioAppTest(unittest.TestCase):
             app.contact_ticket_vars = {"张三": tk.StringVar(value="成人票")}
             dialog = ScenarioDialog(app)
             try:
-                from app import TimePicker
+                from ui_dialogs import TimePicker
                 self.assertIsInstance(dialog.sale_time_picker, TimePicker)
                 self.assertEqual(str(dialog.sale_time_picker.hour_box.cget("state")), "readonly")
                 self.assertEqual(str(dialog.sale_time_picker.minute_box.cget("state")), "readonly")

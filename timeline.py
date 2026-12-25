@@ -32,12 +32,14 @@ class RunTimeline:
         *,
         monotonic: Callable[[], float] = time.monotonic,
         anchor: float | None = None,
+        sink: Callable[[dict], None] | None = None,
     ):
         self._log = log
         self._now_fn = now_fn
         self._monotonic = monotonic
         self._started = monotonic()
         self.anchor = anchor
+        self._sink = sink
         self.events: list[dict] = []
 
     def bind_sale_epoch(self, epoch: float | None) -> None:
@@ -65,4 +67,10 @@ class RunTimeline:
         for key in sorted(fields):
             parts.append("%s=%s" % (key, _format_value(fields[key])))
         self._log(level, "[时间线] " + " ".join(parts))
+        if self._sink is not None:
+            try:
+                self._sink(record)
+            except Exception:
+                # 遥测旁路失败不能影响主流程。
+                pass
         return record

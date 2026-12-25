@@ -7,14 +7,14 @@
 from __future__ import annotations
 
 from domain import (
-    MODE_BUY, MODE_SALE, MODE_VALIDATE, MODE_WATCH,
+    MODE_BUY, MODE_OBSERVE, MODE_SALE, MODE_VALIDATE, MODE_WATCH,
     OUTCOME_AUTH, OUTCOME_ERROR, OUTCOME_EXHAUSTED, OUTCOME_ORDERED, OUTCOME_STOPPED,
     OUTCOME_UNCERTAIN, OUTCOME_VALIDATED, SEAT_CHOICES,
 )
 
 MODE_LABELS = {
     MODE_BUY: "抢票", MODE_SALE: "开售抢票", MODE_WATCH: "监控",
-    MODE_VALIDATE: "验证",
+    MODE_OBSERVE: "只读观测", MODE_VALIDATE: "验证",
 }
 
 REMOVED_REASON_LABELS = {
@@ -232,7 +232,7 @@ def _single_diagnosis(job, outcome, stop_requested=False) -> dict:
     eligible = record.get("last_eligible") if record else None
     waitlist = record.get("last_waitlist") if record else None
     mode = getattr(job, "mode", "") or (record or {}).get("mode") or ""
-    is_sale_like = mode == MODE_SALE or bool((record or {}).get("sale_at"))
+    is_sale_like = mode in (MODE_SALE, MODE_OBSERVE) or bool((record or {}).get("sale_at"))
     only_waitlist = bool(
         record and eligible == 0 and int(waitlist or 0) > 0
         and not int(getattr(outcome, "observed_hits", 0) or 0)

@@ -92,6 +92,26 @@ def configure_logging(log_dir: str, *, console: bool = False, gui_callback=None,
         handler = GuiLogHandler(gui_callback)
         handler.addFilter(account_filter)
         logger.addHandler(handler)
+    # 本地结构化遥测（默认开启，仅写 cache/telemetry；可用环境变量关闭）。
+    try:
+        import os as _os
+        import telemetry as _telemetry
+        try:
+            from profile_config import IS_PUBLIC as _IS_PUBLIC
+        except Exception:
+            _IS_PUBLIC = False
+        flag = str(_os.environ.get(
+            "TICKET12306_TELEMETRY", "0" if _IS_PUBLIC else "1",
+        )).strip().lower()
+        if flag not in ("0", "false", "off", "no"):
+            telemetry_dir = _os.path.join(
+                _os.path.dirname(_os.path.abspath(log_dir)), "telemetry",
+            )
+            _telemetry.configure_telemetry(telemetry_dir)
+        else:
+            _telemetry.configure_telemetry(None)
+    except Exception:
+        pass
     return logger
 
 

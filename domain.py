@@ -44,6 +44,7 @@ MODE_WATCH = "watch"
 MODE_BUY = "buy"
 MODE_VALIDATE = "validate"
 MODE_SALE = "sale"
+MODE_OBSERVE = "observe"  # 只读观测（dry-run）：按开售节奏查票，命中只记录 would_hit，永不进入下单链路
 
 OUTCOME_ORDERED = "ordered"
 OUTCOME_UNCERTAIN = "uncertain"
@@ -58,6 +59,13 @@ SUCCESS_STOP_GROUP = "group"
 SUCCESS_STOP_ALL = "all"
 SUCCESS_STOP_NONE = "none"
 SUCCESS_STOP_POLICIES = (SUCCESS_STOP_GROUP, SUCCESS_STOP_ALL, SUCCESS_STOP_NONE)
+
+# 开售冲刺节奏：标准模式保持保守下限；极速开售（无限制模式）只放宽开售窗口内的下限。
+STANDARD_SALE_MIN_INTERVAL = 3.0
+TURBO_SALE_MIN_INTERVAL = 0.1
+TURBO_SALE_DEFAULT_INTERVAL = 0.3
+TURBO_SALE_MIN_TRANSACTION_GAP = 0.03
+TURBO_SALE_DEFAULT_TRANSACTION_GAP = 0.05
 
 
 def mask_name(name: str) -> str:
@@ -217,6 +225,9 @@ class RuntimePolicy:
     sale_window_seconds: float = 180.0
     success_policy: str = SUCCESS_STOP_GROUP
     max_orders: int = 0
+    # 极速开售（无限制模式）：仅 MODE_SALE 生效；默认关闭以保持旧调用方的标准节奏。
+    turbo_sale: bool = False
+    turbo_transaction_gap: float = TURBO_SALE_DEFAULT_TRANSACTION_GAP
 
 
 @dataclass(frozen=True)
@@ -231,6 +242,8 @@ class RunnerJob:
     cookie: str = field(repr=False)
     target: TripTarget = field(default_factory=lambda: TripTarget("", "", "", "", ""))
     mode: str = MODE_BUY
+    # 仅用于遥测分组（本地保存、最长 60 字符），不参与下单逻辑。
+    experiment_tag: str = ""
 
     @property
     def job_id(self) -> str:
@@ -245,6 +258,7 @@ class RunOutcome:
     message: str = ""
     run_id: Optional[int] = None
     reconciled: bool = False
+    # 只读观测：命中次数与最近一次命中摘要（不产生订单）。
     observed_hits: int = 0
     observed_train: str = ""
     observed_seat: str = ""
@@ -254,7 +268,7 @@ class RunOutcome:
     depart_time: str = ""
     arrive_time: str = ""
     duration: str = ""
-    # 本轮战报摘要（公共版为轻量 HTTP/漏斗统计；无统计时为 None）。
+    # 本轮战报原始摘要（遥测 record 的本地副本）；无遥测或旧构造为 None。
     battle_report: Optional[dict] = field(default=None, repr=False)
 
     @property

@@ -2,6 +2,7 @@
 """请求层：Cookie、双优先级串行节流、异常分类与响应校验。"""
 from __future__ import annotations
 
+from collections import deque
 import random
 import threading
 import time
@@ -153,16 +154,19 @@ class RailSession:
         self.http = requests.Session()
         self.http.headers.update(DEFAULT_HEADERS)
         background = min_interval if background_interval is None else background_interval
-        self.background_interval = max(0.2, float(background))
-        self.transaction_interval = max(0.1, float(transaction_interval))
+        # 仅防 0/负值：标准节奏的 2.4 秒/0.1 秒下限由调用方（engine/settings）控制；
+        # 极速开售（仅开售窗口）会传入更小的合法间隔。
+        self.background_interval = max(0.02, float(background))
+        self.transaction_interval = max(0.01, float(transaction_interval))
         self._last_call = 0.0
         self.last_send_monotonic = 0.0
+        self.last_send_wall = 0.0
         self._pace_lock = threading.Lock()
         self._stats_lock = threading.Lock()
         self._request_stats = {
-            "total": 0, "errors": 0, "status_200": 0, "status_401": 0,
-            "status_403": 0, "status_429": 0, "status_5xx": 0,
-            "status_other": 0, "_rtt_ms": [],
+            "total": 0, "status_200": 0, "status_401": 0, "status_403": 0,
+            "status_429": 0, "status_5xx": 0, "status_other": 0, "errors": 0,
+            "_rtt_ms": deque(maxlen=200),
         }
         if cookie_str:
             self.set_cookies(cookie_str)
@@ -214,8 +218,10 @@ class RailSession:
 
     def _request(self, method: str, url: str, *, priority: str, **kwargs):
         self.throttle(priority)
-        kwargs.setdefault("timeout", 12)
+        # 节流等待结束后、真正发包前的墙钟时刻，供开售校时剔除等待偏差。
+        self.last_send_wall = time.time()
         started_mono = time.monotonic()
+        kwargs.setdefault("timeout", 12)
         with self._stats_lock:
             self._request_stats["total"] += 1
         try:

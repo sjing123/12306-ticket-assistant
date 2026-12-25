@@ -206,6 +206,7 @@ class PreferenceSettingsAndPersistenceTest(unittest.TestCase):
             "sale_time": "12:45", "sale_date": "2026-12-05", "presale_days": 15,
         })
         raw["runtime"].update({
+            "turbo_sale": False,
             "sale_interval": 3.0, "sale_lead_seconds": 20,
             "sale_window_seconds": 180,
         })
@@ -226,7 +227,8 @@ class PreferenceSettingsAndPersistenceTest(unittest.TestCase):
             ("target", "sale_date", "2026-13-40"),
         ):
             raw = self._raw()
-            raw["runtime"].update({"sale_interval": 3, "sale_lead_seconds": 20,
+            raw["runtime"].update({"turbo_sale": False,
+                                   "sale_interval": 3, "sale_lead_seconds": 20,
                                    "sale_window_seconds": 180})
             raw["targets"][0].update({"sale_time": "12:45", "presale_days": 15})
             if section == "runtime":
@@ -266,6 +268,7 @@ class PreferenceSettingsAndPersistenceTest(unittest.TestCase):
                 "arrive_tolerance": 15,
                 "sale_time": "12:45", "presale_days": 14,
                 "sale_lead_seconds": 30, "sale_window_seconds": 240,
+                "turbo_sale": True,
                 "sale_interval": 3.5,
             }, path)
             prefs = load_ui_preferences(path)

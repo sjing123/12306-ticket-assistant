@@ -1,5 +1,16 @@
 # 更新日志
 
+## v1.5.0 - 2026-12-25 · Phase 2 单源化
+
+- 公开版代码改为由个人版母版通过单源发布脚本 `tools/dev.py publish-public` 自动导出；两版共用同一套模块化 UI（`app.py` + `app_*_mixin.py` + `ui_dialogs.py`）、引擎、精确校时、只读观测、极速开售边界探测、场景库、托盘、看门狗、护栏、关闭确认与登录票据刷新（`login_qr.py`）。
+- 公开 profile（导出树中 `profile_config.py` 为 `PROFILE="public", IS_PUBLIC=True`）差异：
+  - 窗口标题基础名「12306 选票助手（公开版）」、公开版独立互斥体 `Local\12306TicketAssistant.Public.Desktop.SingleInstance`、托盘名 `ticket12306_public`；
+  - 强制关闭本地遥测（不写 `cache/telemetry`，不落盘 runs/events）；
+  - 不启用后台登录保活（`_login_keepalive_tick` 直接返回，登录检查不持久化刷新后的 Cookie）；
+  - 其余功能与个人版一致。
+- 发布流程：白名单导出 → 隐私扫描（无 cache/日志/本机路径/账号配置）→ 对导出树跑公开 profile 测试（**345 项通过**）→ 同步公开仓库 → 只 add 明确文件 → commit/push → 校验本地与远端一致。公开仓库 README/CHANGELOG/PROJECT_NOTES/.github 保留公开仓库自己的内容；过期单体版专属文件（`notify_dialog.py`）自动移除。
+- 测试：公开版测试 = 母版共享测试去掉公开 profile 关闭的 `test_login_keepalive.py`、`test_telemetry.py`；原公开独有测试已迁入母版（`test_login_qr_shared.py`、`test_notify_settings.py`、`test_preview_multiselect.py`）。
+
 ## v1.4.4 - 2026-12-25
 
 - `login_qr.py` 纳入共享模块（个人版 → 公开版由 `tools/dev.py port` 自动同步，不再单独维护）：

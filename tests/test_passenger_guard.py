@@ -9,7 +9,7 @@ from dataclasses import replace
 from unittest.mock import MagicMock, patch
 
 from domain import (
-    MODE_BUY, MODE_SALE, MODE_WATCH, OUTCOME_ORDERED, OUTCOME_RETRYABLE,
+    MODE_BUY, MODE_OBSERVE, MODE_SALE, MODE_WATCH, OUTCOME_ORDERED, OUTCOME_RETRYABLE,
     OUTCOME_STOPPED, OUTCOME_UNCERTAIN, RunOutcome, RunnerJob, RuntimePolicy, TripTarget,
 )
 from engine import AccountRunner, CommitGate, CriticalTracker, TaskCoordinator
@@ -120,9 +120,11 @@ class StartupConflictsTest(unittest.TestCase):
         tomorrow = RunnerJob("账号B", "c", replace(make_target(), train_date="2027-01-08"), MODE_BUY)
         other_person = RunnerJob("账号B", "c", replace(make_target(), passengers=("李四",)), MODE_BUY)
         watch = RunnerJob("账号B", "c", make_target(), MODE_WATCH)
+        observe = RunnerJob("账号B", "c", make_target(), MODE_OBSERVE)
         self.assertEqual(find_startup_conflicts([base, tomorrow]), [])
         self.assertEqual(find_startup_conflicts([base, other_person]), [])
         self.assertEqual(find_startup_conflicts([base, watch]), [])
+        self.assertEqual(find_startup_conflicts([base, observe]), [])
 
     def test_identical_target_multi_account_left_to_group_gate(self):
         first = RunnerJob("账号A", "c", make_target(), MODE_BUY)
@@ -271,6 +273,7 @@ class EngineGuardWiringTest(unittest.TestCase):
             MagicMock(), MagicMock(), CommitGate(True), CriticalTracker(), threading.Event(),
             session_factory=lambda cookie: object(),
             conflict_guard=guard,
+            telemetry=False,
         )
 
     def _poll(self, runner, hit):

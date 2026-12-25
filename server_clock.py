@@ -2,12 +2,86 @@
 """北京时间与服务器时钟校准，供开售模式计算待命/冲刺时刻。"""
 from __future__ import annotations
 
+import math
+import statistics
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 
 CST = timezone(timedelta(hours=8), name="Asia/Shanghai")
 CLOCK_SYNC_URL = "https://kyfw.12306.cn/otn/leftTicket/init"
+
+
+def _wait_until_wall(target_epoch: float) -> None:
+    """墙钟毫秒级等待：远距离 sleep，最后约 10ms 忙等以规避 Windows 定时器粒度。"""
+    while True:
+        remaining = target_epoch - time.time()
+        if remaining <= 0:
+            return
+        if remaining > 0.012:
+            time.sleep(remaining - 0.010)
+        else:
+            while time.time() < target_epoch:
+                pass
+            return
+
+
+def estimate_date_edge_offset(records, target_second: float):
+    """从秒翻转（Date=D → Date=D+1）两侧的样本估算本机相对服务器的时钟偏差。
+
+    records 为 (sent_wall, recv_wall, date_epoch) 或同名字段字典。响应生成时刻
+    取发送/接收中点；取翻转前最后一个中点与翻转后第一个中点，边界取二者中点。
+    """
+    old = []
+    new = []
+    rtts = []
+    for item in records or ():
+        if isinstance(item, dict):
+            sent = float(item["sent"])
+            recv = float(item["recv"])
+            date_epoch = float(item["date_epoch"])
+        else:
+            sent, recv, date_epoch = (float(item[0]), float(item[1]), float(item[2]))
+        rtt = max(0.0, recv - sent)
+        if date_epoch == float(target_second) - 1.0:
+            old.append((sent, recv))
+            rtts.append(rtt)
+        elif date_epoch == float(target_second):
+            new.append((sent, recv))
+            rtts.append(rtt)
+    if not old or not new or not rtts:
+        return None
+    old_max = max((sent + recv) / 2.0 for sent, recv in old)
+    new_min = min((sent + recv) / 2.0 for sent, recv in new)
+    rtt = float(statistics.median(rtts))
+    method = "midpoint"
+    if new_min >= old_max:
+        gap = new_min - old_max
+        boundary = (old_max + new_min) / 2.0
+        uncertainty = gap / 2.0 + rtt / 2.0
+    else:
+        # 高延迟/抖动时，慢响应的中点可能晚于快响应，导致中点顺序交叉。
+        # 此时改用严格保守边界：旧 Date（target-1）样本的发送时刻一定早于翻转，
+        # 新 Date（target）样本的接收时刻一定晚于翻转；用 [max(旧sent), min(新recv)] 夹住边界。
+        lower = max(sent for sent, _recv in old)
+        upper = min(recv for _sent, recv in new)
+        if upper <= lower:
+            return None
+        gap = upper - lower
+        boundary = (lower + upper) / 2.0
+        uncertainty = gap / 2.0
+        method = "conservative_bracket"
+    return {
+        "offset": float(target_second) - boundary,
+        "gap": gap,
+        "rtt": rtt,
+        "uncertainty": uncertainty,
+        "samples": len(old) + len(new),
+        "old_samples": len(old),
+        "new_samples": len(new),
+        "method": method,
+    }
 
 
 def parse_china_datetime(date_text: str, time_text: str) -> datetime:
@@ -68,6 +142,8 @@ class ServerClock:
         self.roundtrip = 0.0
         self.uncertainty = 0.0
         self.samples = ()
+        self.precise = False
+        self.precise_info = {}
 
     def now(self) -> float:
         return float(self._now_fn()) + self.offset
@@ -76,6 +152,11 @@ class ServerClock:
         t0 = float(self._now_fn())
         resp = sess.get(CLOCK_SYNC_URL, priority="background")
         t1 = float(self._now_fn())
+        # RailSession 的本地节流可能在 get() 内先等待数秒；那段时间不属于网络往返。
+        # 优先使用真正发包前的墙钟时刻，避免把节流等待误算成 RTT、把服务器时钟估快。
+        sent_wall = getattr(sess, "last_send_wall", None)
+        if isinstance(sent_wall, (int, float)) and t0 <= float(sent_wall) <= t1:
+            t0 = float(sent_wall)
         status = int(getattr(resp, "status_code", 0) or 0)
         if status >= 400:
             raise RuntimeError("校准服务器时间失败：HTTP %s" % status)
@@ -111,4 +192,137 @@ class ServerClock:
         self.uncertainty = self.roundtrip / 2.0 + 0.5
         self.samples = tuple(measured)
         self.synced = True
+        return self.offset
+
+    def sync_precise(
+        self, sessions, *, half_window: float = 0.65, stagger: float = 0.025,
+        join_grace: float = 3.0, max_attempts: int = 2,
+        deadline_wall: float | None = None,
+    ) -> float:
+        """多连接错峰采样 HTTP Date 秒翻转边界，把偏差从 ±0.5s 级收敛到数十毫秒级。
+
+        默认最多尝试两次：首次按粗校时预测翻转；若未捕捉到完整翻转（例如粗校时偏差
+        使采样窗错过边界，或高抖动导致样本中点交叉），用本轮有效样本中 RTT 最小的一条
+        重新估计偏差，并对下一个整秒翻转再采样一次。deadline_wall 为可选墙钟截止时间，
+        只约束重试，避免临近开售时拖过开售。
+        """
+        sessions = [sess for sess in (sessions or ()) if hasattr(sess, "get")]
+        if not sessions:
+            raise RuntimeError("精确校时失败：没有可用会话")
+        if not self.synced:
+            raise RuntimeError("精确校时前需要先完成粗校时")
+        n_sessions = len(sessions)
+        attempts = 0
+        total_records = 0
+        total_errors = 0
+        error_kinds = []
+        estimate = None
+        target_second = None
+        offset_guess = float(self.offset)
+        # 粗校时不确定性越大，首轮采样窗适当加宽；上限 1.0 秒，避免请求过多。
+        half = max(float(half_window), min(1.0, float(self.uncertainty or 0.0) + 0.10))
+        while attempts < max(1, int(max_attempts)):
+            now_wall = time.time()
+            target_second = float(math.floor(float(self._now_fn()) + offset_guess) + 2.0)
+            predicted_boundary = target_second - offset_guess
+            start = predicted_boundary - float(half)
+            end = predicted_boundary + float(half)
+            if start < now_wall + 0.02:
+                target_second += 1.0
+                predicted_boundary += 1.0
+                start += 1.0
+                end += 1.0
+            if attempts >= 1 and deadline_wall is not None:
+                if end + float(join_grace) > float(deadline_wall):
+                    break
+            attempts += 1
+            if start > time.time():
+                _wait_until_wall(start)
+            records = []
+            errors = []
+            lock = threading.Lock()
+
+            def _worker(slot: int, _start=start, _end=end, _records=records,
+                        _errors=errors, _lock=lock) -> None:
+                index = slot
+                while True:
+                    scheduled = _start + index * float(stagger)
+                    if scheduled > _end + 0.001:
+                        break
+                    _wait_until_wall(scheduled)
+                    if time.time() > _end + 0.20:
+                        break
+                    t0 = time.time()
+                    try:
+                        resp = sessions[slot].get(CLOCK_SYNC_URL, priority="background")
+                    except Exception as exc:
+                        with _lock:
+                            _errors.append(exc.__class__.__name__)
+                        index += n_sessions
+                        continue
+                    t1 = time.time()
+                    status = int(getattr(resp, "status_code", 0) or 0)
+                    raw = (getattr(resp, "headers", {}) or {}).get("Date")
+                    if status >= 400 or not raw:
+                        with _lock:
+                            _errors.append("http_%s" % status)
+                        index += n_sessions
+                        continue
+                    try:
+                        server_dt = parsedate_to_datetime(raw)
+                        if server_dt.tzinfo is None:
+                            server_dt = server_dt.replace(tzinfo=timezone.utc)
+                        date_epoch = float(server_dt.timestamp())
+                    except Exception:
+                        with _lock:
+                            _errors.append("bad_date")
+                        index += n_sessions
+                        continue
+                    sent_wall = getattr(sessions[slot], "last_send_wall", None)
+                    if not isinstance(sent_wall, (int, float)) or not (t0 <= float(sent_wall) <= t1):
+                        sent_wall = t0
+                    with _lock:
+                        _records.append({
+                            "sent": float(sent_wall), "recv": float(t1),
+                            "date_epoch": date_epoch,
+                        })
+                    index += n_sessions
+
+            threads = [
+                threading.Thread(target=_worker, args=(slot,), daemon=True)
+                for slot in range(n_sessions)
+            ]
+            for thread in threads:
+                thread.start()
+            join_deadline = time.monotonic() + max(0.0, (end - time.time())) + float(join_grace)
+            for thread in threads:
+                thread.join(max(0.0, join_deadline - time.monotonic()))
+            total_records += len(records)
+            total_errors += len(errors)
+            error_kinds.extend(errors)
+            estimate = estimate_date_edge_offset(records, target_second)
+            if estimate is not None:
+                break
+            # 用本轮最快响应的中点重新估计偏差，下一次采样对准下一个整秒翻转。
+            if records:
+                best = min(records, key=lambda item: max(0.0, item["recv"] - item["sent"]))
+                best_rtt = max(0.0, best["recv"] - best["sent"])
+                offset_guess = float(best["date_epoch"]) + 0.5 - (best["sent"] + best["recv"]) / 2.0
+                half = max(float(half_window), min(1.0, 0.5 + best_rtt / 2.0 + 0.15))
+            else:
+                break
+        if estimate is None:
+            raise RuntimeError(
+                "精确校时失败：未捕捉到完整秒翻转（尝试 %d 次，共记录 %d 条，错误 %s）"
+                % (attempts, total_records, ",".join(sorted(set(error_kinds))[:5]) or "无")
+            )
+        self.offset = float(estimate["offset"])
+        self.roundtrip = float(estimate["rtt"])
+        self.uncertainty = float(estimate["uncertainty"])
+        self.precise = True
+        self.precise_info = dict(estimate)
+        self.precise_info["target_second"] = target_second
+        self.precise_info["total_records"] = total_records
+        self.precise_info["errors"] = total_errors
+        self.precise_info["attempts"] = attempts
         return self.offset

@@ -6,10 +6,11 @@ import argparse
 import logging
 import os
 import sys
+from dataclasses import replace
 
 from credentials import list_accounts
 from domain import (
-    AccountConfig, MODE_BUY, MODE_SALE, MODE_VALIDATE, MODE_WATCH, OUTCOME_AUTH,
+    AccountConfig, MODE_BUY, MODE_OBSERVE, MODE_SALE, MODE_VALIDATE, MODE_WATCH, OUTCOME_AUTH,
     OUTCOME_EXHAUSTED, OUTCOME_ORDERED, OUTCOME_STOPPED, OUTCOME_UNCERTAIN,
     OUTCOME_VALIDATED, RunnerJob,
 )
@@ -95,8 +96,12 @@ def build_parser() -> argparse.ArgumentParser:
                        help="首次命中后走到确认占座前停下，用于验证链路")
     group.add_argument("--sale", action="store_true",
                        help="开售模式：按出发站起售时间提前待命，到点冲刺查票并自动下单")
+    group.add_argument("--observe", action="store_true",
+                       help="只读观测（dry-run）：按开售节奏精确校时/边界探测/查票，命中只记录 would_hit，绝不下单")
     parser.add_argument("--account", action="append", default=[],
                         help="只使用指定账号；可重复传入")
+    parser.add_argument("--experiment-tag", default="",
+                        help="实验标签（可选，最长 60 字符），仅写入本地 run_summary 供报表分组")
     parser.add_argument("--resolve-run", type=int, default=None,
                         help="人工核对后解除指定待核对记录")
     parser.add_argument("--outcome", choices=("no-order", "ordered"), default=None,
@@ -125,6 +130,7 @@ def _manual_resolve(journal: OrderJournal, args) -> int:
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
     configure_logging(os.path.join(HERE, "cache", "logs"), console=True)
+    experiment_tag = " ".join(str(args.experiment_tag or "").split())[:60]
     try:
         journal = OrderJournal()
     except Exception as exc:
@@ -148,7 +154,10 @@ def main(argv=None) -> int:
 
     mode = (
         MODE_WATCH if args.dry_run
-        else (MODE_VALIDATE if args.no_confirm else (MODE_SALE if args.sale else MODE_BUY))
+        else (
+            MODE_OBSERVE if args.observe
+            else (MODE_VALIDATE if args.no_confirm else (MODE_SALE if args.sale else MODE_BUY))
+        )
     )
     assigned_jobs = None
     if config.has_account_assignments:
@@ -159,7 +168,11 @@ def main(argv=None) -> int:
         except ConfigError as exc:
             log.error("任务分配无效：%s", redact_text(exc))
             return 2
-    if mode == MODE_SALE:
+    if assigned_jobs is not None and experiment_tag:
+        assigned_jobs = [
+            replace(job, experiment_tag=experiment_tag) for job in assigned_jobs
+        ]
+    if mode in (MODE_SALE, MODE_OBSERVE):
         check_targets = []
         if assigned_jobs is not None:
             for job in assigned_jobs:
@@ -169,7 +182,7 @@ def main(argv=None) -> int:
             check_targets = list(targets)
         for index, target in enumerate(check_targets):
             if not target.sale_time:
-                log.error("第 %d 个任务行程启用了 --sale，但未配置 sale_time（出发站起售时间）" % (index + 1))
+                log.error("第 %d 个任务行程启用了开售节奏，但未配置 sale_time（出发站起售时间）" % (index + 1))
                 return 2
             try:
                 sale_dt = sale_start_datetime(target)
@@ -241,7 +254,10 @@ def main(argv=None) -> int:
         else:
             for target in targets:
                 jobs = [
-                    RunnerJob(account.name, account.cookie, target, mode)
+                    RunnerJob(
+                        account.name, account.cookie, target, mode,
+                        experiment_tag=experiment_tag,
+                    )
                     for account in accounts
                 ]
                 log.info(

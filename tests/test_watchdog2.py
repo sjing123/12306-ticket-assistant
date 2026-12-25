@@ -167,7 +167,7 @@ class WatchdogAppTest(unittest.TestCase):
         finally:
             _cleanup(app)
 
-    def test_login_check_timeout_cancels_task(self):
+    def test_login_check_and_keepalive_timeouts_cancel_tasks(self):
         import app as app_module
         app = app_module.App()
         try:
@@ -184,6 +184,17 @@ class WatchdogAppTest(unittest.TestCase):
             self.assertIsNone(app._task_registry.start("login_check", 3))
             task.finish()
             self.assertIsNotNone(app._task_registry.start("login_check", 3))
+
+            keep_task = app._task_registry.start("keepalive", 4)
+            app._keepalive_task = keep_task
+            app._keepalive_running = True
+            app._keepalive_generation = 4
+            app._keepalive_budget_seconds = 66.0
+            app._keepalive_timeout()
+            self.assertTrue(keep_task.cancelled)
+            self.assertFalse(app._keepalive_running)
+            self.assertEqual(app._keepalive_generation, 5)
+            keep_task.finish()
         finally:
             for item in app._task_registry.active():
                 item.finish()

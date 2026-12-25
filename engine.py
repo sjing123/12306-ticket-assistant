@@ -6,14 +6,16 @@ import logging
 import random
 import threading
 import time
+import uuid
 from dataclasses import replace
 from typing import Callable, Optional
 
 from domain import (
-    MODE_BUY, MODE_SALE, MODE_VALIDATE, MODE_WATCH, OUTCOME_AUTH, OUTCOME_ERROR,
+    MODE_BUY, MODE_OBSERVE, MODE_SALE, MODE_VALIDATE, MODE_WATCH, OUTCOME_AUTH, OUTCOME_ERROR,
     OUTCOME_EXHAUSTED, OUTCOME_ORDERED, OUTCOME_RETRYABLE, OUTCOME_STOPPED,
     OUTCOME_UNCERTAIN, OUTCOME_VALIDATED, RouteOption, RunOutcome, RunnerJob, RuntimePolicy,
-    SUCCESS_STOP_ALL, SUCCESS_STOP_GROUP, SUCCESS_STOP_NONE, SUCCESS_STOP_POLICIES,
+    STANDARD_SALE_MIN_INTERVAL, SUCCESS_STOP_ALL, SUCCESS_STOP_GROUP, SUCCESS_STOP_NONE,
+    SUCCESS_STOP_POLICIES, TURBO_SALE_MIN_INTERVAL,
 )
 from errors import (
     AuthExpired, BusinessRejected, EndpointUnavailable, OrderDeadlineExceeded,
@@ -28,7 +30,7 @@ from order import (
 from power_guard import keep_system_awake
 from query import (
     RouteTicketCollector, candidate_and_waitlist_report, discover_query_path, pick,
-    query, resolve_query_url, ticket_row_key,
+    query, resolve_query_url, ticket_row_key, train_type_key,
 )
 from session import RailSession
 from server_clock import ServerClock, format_china_time, sale_start_epoch
@@ -38,7 +40,13 @@ from state import (
     PHASE_TOKEN_READY, PHASE_UNKNOWN, PHASE_VALIDATED, PHASE_WAIT_ORDER,
 )
 from timeline import RunTimeline
+from engine_telemetry import TelemetryMixin
+from engine_support import (
+    _NO_HIT_REASON_LABELS, _outcome_status_text, no_hit_reason_text, route_train_text,
+    CommitGate, CompositeCommitGate, JobStopControl, CriticalTracker,
+)
 from passenger_guard import PassengerConflictGuard
+from telemetry import get_telemetry, get_version, stable_config_hash
 
 from domain import SEAT_CODE
 
@@ -46,258 +54,43 @@ logger = logging.getLogger("ticket12306.engine")
 
 # 开售前多久进入就绪预热；预热在开始待命查票前完成。
 SALE_WARMUP_LEAD_SECONDS = 30.0
+# 极速开售（仅 MODE_SALE + turbo_sale）：单账号仍严格串行；被限流/异常后放慢并保持一段冷却。
+TURBO_BACKGROUND_FACTOR = 0.85
+TURBO_RISK_HOLD_SECONDS = 10.0
+TURBO_CHALLENGE_EXTRA_SECONDS = 30.0
+TURBO_RISK_MIN_PERIOD = 1.0
+TURBO_WAIT_POLL_INTERVAL = 0.2
+TURBO_BACKUP_EVERY = 4
+TURBO_MIN_REQUEST_GAP = 0.03
+# 开售边界多连接错峰探测（仅极速开售）：4 条独立长连接，聚合每 25ms 一次查询，
+# 从开售前 0.30s 持续到开售后 0.70s；命中任意一个可购结果立即停止其余探测并下单。
+TURBO_BURST_BEFORE = 0.30
+TURBO_BURST_AFTER = 0.70
+TURBO_BURST_PREWARM_LEAD = 4.0
+TURBO_BURST_CONNECTIONS = 4
+TURBO_BURST_STAGGER = 0.025
+TURBO_BURST_SESSION_GAP = 0.02
+# 只读观测模式：开售窗口结束后再多收集 30 秒状态轨迹，然后自动停止。
+OBSERVE_AUTO_STOP_TAIL_SECONDS = 30.0
 
 
-def route_train_text(target) -> str:
-    trains = ",".join(target.trains) if target.trains else "车次按排序"
-    return "%s，%s" % (trains, "/".join(target.seats))
 
 
-def _outcome_status_text(outcome: RunOutcome) -> str:
-    return {
-        OUTCOME_ORDERED: "已下单",
-        OUTCOME_UNCERTAIN: "待核对",
-        OUTCOME_VALIDATED: "验证通过",
-        OUTCOME_STOPPED: "已停止",
-        OUTCOME_AUTH: "登录失效",
-        OUTCOME_EXHAUSTED: "达到上限",
-        OUTCOME_ERROR: "异常",
-    }.get(outcome.kind, outcome.kind)
 
 
-_NO_HIT_REASON_LABELS = (
-    ("not_bookable", "暂不可订/无票"),
-    ("missing_secret", "缺少下单凭证"),
-    ("excluded_trains", "命中排除车次"),
-    ("train_type", "车次类型不符"),
-    ("depart_time", "出发时间窗排除"),
-    ("arrive_time", "到达时间窗排除"),
-    ("seat_or_inventory", "席别/余票不足"),
-)
 
 
-def no_hit_reason_text(report: dict, skip=()) -> str:
-    """把候选过滤报告压缩成一行可操作原因，用于未命中状态与日志。"""
-    removed = report.get("removed") or {}
-    examples = report.get("examples") or {}
-    parts = []
-    for key, label in _NO_HIT_REASON_LABELS:
-        if key in skip:
-            continue
-        count = int(removed.get(key, 0) or 0)
-        if count <= 0:
-            continue
-        sample = ""
-        items = examples.get(key) or []
-        if items:
-            item = items[0]
-            code = str(item.get("train_code") or "").strip()
-            if key == "arrive_time":
-                clock = str(item.get("arrive_time") or "").strip()
-            elif key in ("depart_time", "not_bookable"):
-                clock = str(item.get("start_time") or "").strip()
-            else:
-                clock = ""
-            sample = " ".join(part for part in (code, clock) if part)
-        suffix = "（如 %s）" % sample if sample else ""
-        parts.append("%s %d 趟%s" % (label, count, suffix))
-    return "、".join(parts)
 
 
-class CommitGate:
-    """多账号提交闸门。
-
-    stop_on_success=True 时，同一时刻只允许一个账号处于确认占座/等待分配阶段。
-    另外，启动时发现的未决订单会登记为 pending recovery，在核对完成前不允许
-    任何账号进入确认占座。
-    """
-
-    def __init__(self, enabled: bool = True, max_orders: int = 1):
-        self.enabled = bool(enabled)
-        self.max_orders = max(1, int(max_orders))
-        self._lock = threading.Lock()
-        self._state = "open" if self.enabled else "disabled"
-        self._owner: Optional[str] = None
-        self._pending_recoveries: set[str] = set()
-        self._ordered = 0
-
-    @property
-    def status(self) -> str:
-        with self._lock:
-            return self._state
-
-    def pending_recovery_count(self) -> int:
-        with self._lock:
-            return len(self._pending_recoveries)
-
-    def add_pending_recovery(self, key: str) -> None:
-        if not self.enabled:
-            return
-        with self._lock:
-            self._pending_recoveries.add(key)
-
-    def remove_pending_recovery(self, key: str) -> None:
-        if not self.enabled:
-            return
-        with self._lock:
-            self._pending_recoveries.discard(key)
-
-    def acquire(self, account: str) -> bool:
-        if not self.enabled:
-            return True
-        with self._lock:
-            if (
-                self._state == "open" and not self._pending_recoveries
-                and self._ordered < self.max_orders
-            ):
-                self._state = "committing"
-                self._owner = account
-                return True
-            return False
-
-    def release(self, account: str) -> None:
-        if not self.enabled:
-            return
-        with self._lock:
-            if self._state == "committing" and self._owner == account:
-                self._state = "open"
-                self._owner = None
-
-    def mark_unknown(self, account: str) -> None:
-        if not self.enabled:
-            return
-        with self._lock:
-            if self._state in ("open", "committing", "unknown") and self._owner in (None, account):
-                self._state = "unknown"
-                self._owner = account
-
-    def mark_ordered(self, account: str) -> None:
-        if not self.enabled:
-            return
-        with self._lock:
-            if self._state in ("open", "committing", "unknown") and self._owner in (None, account):
-                self._ordered += 1
-                if self._ordered >= self.max_orders:
-                    self._state = "won"
-                    self._owner = account
-                else:
-                    self._state = "open"
-                    self._owner = None
-
-    @property
-    def ordered_count(self) -> int:
-        with self._lock:
-            return self._ordered
 
 
-class CompositeCommitGate:
-    """把组内闸门与全局订单预算闸门组合成一个闸门接口。"""
-
-    def __init__(self, *gates):
-        self.gates = [gate for gate in gates if gate is not None]
-
-    @property
-    def enabled(self) -> bool:
-        return any(gate.enabled for gate in self.gates)
-
-    @property
-    def status(self) -> str:
-        states = [gate.status for gate in self.gates if gate.enabled]
-        for state in ("unknown", "won", "committing"):
-            if state in states:
-                return state
-        return "open" if states else "disabled"
-
-    def pending_recovery_count(self) -> int:
-        return sum(gate.pending_recovery_count() for gate in self.gates if gate.enabled)
-
-    def add_pending_recovery(self, key: str) -> None:
-        for gate in self.gates:
-            if gate.enabled:
-                gate.add_pending_recovery(key)
-
-    def remove_pending_recovery(self, key: str) -> None:
-        for gate in self.gates:
-            if gate.enabled:
-                gate.remove_pending_recovery(key)
-
-    def acquire(self, account: str) -> bool:
-        acquired = []
-        for gate in self.gates:
-            if not gate.enabled:
-                continue
-            if not gate.acquire(account):
-                for previous in reversed(acquired):
-                    previous.release(account)
-                return False
-            acquired.append(gate)
-        return True
-
-    def release(self, account: str) -> None:
-        for gate in self.gates:
-            gate.release(account)
-
-    def mark_unknown(self, account: str) -> None:
-        for gate in self.gates:
-            gate.mark_unknown(account)
-
-    def mark_ordered(self, account: str) -> None:
-        for gate in self.gates:
-            gate.mark_ordered(account)
 
 
-class JobStopControl:
-    """单账号停止事件 + 组内共享停止事件；set() 仍表示整组停止。"""
-
-    def __init__(self, group_event: threading.Event, job_event: Optional[threading.Event] = None):
-        self._group = group_event
-        self._job = job_event or threading.Event()
-
-    def set(self) -> None:
-        self._group.set()
-
-    def is_set(self) -> bool:
-        return self._group.is_set() or self._job.is_set()
-
-    def wait(self, timeout: Optional[float] = None) -> bool:
-        if self.is_set():
-            return True
-        if timeout is None:
-            while not self.is_set():
-                self._job.wait(0.05)
-            return True
-        deadline = time.monotonic() + max(0.0, float(timeout))
-        while not self.is_set():
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return False
-            self._job.wait(min(0.05, remaining))
-        return True
-
-    @property
-    def personal_stopped(self) -> bool:
-        return self._job.is_set() and not self._group.is_set()
 
 
-class CriticalTracker:
-    def __init__(self):
-        self._lock = threading.Lock()
-        self._depth = 0
-
-    def enter(self) -> None:
-        with self._lock:
-            self._depth += 1
-
-    def exit(self) -> None:
-        with self._lock:
-            self._depth = max(0, self._depth - 1)
-
-    def active(self) -> int:
-        with self._lock:
-            return self._depth
 
 
-class AccountRunner:
+class AccountRunner(TelemetryMixin):
     """单账号、单行程的执行器。"""
 
     def __init__(
@@ -313,6 +106,7 @@ class AccountRunner:
         session_factory: Optional[Callable[[str], RailSession]] = None,
         clock: Optional[ServerClock] = None,
         on_status: Optional[Callable[[RunnerJob, str, str], None]] = None,
+        telemetry=None,
         conflict_guard=None,
     ):
         self.job = job
@@ -323,16 +117,26 @@ class AccountRunner:
         self.critical = critical
         self.stop_event = stop_event
         self.conflict_guard = conflict_guard
-        self._run_stats = {
-            "rounds": 0, "queries": 0, "rate_limited": 0, "auth_failures": 0,
-            "other_errors": 0, "last_eligible": None, "last_waitlist": None,
-            "last_removed": None, "risk_events": 0,
-        }
-        self._request_metrics_snapshot = {}
         if session_factory is None:
             def session_factory(cookie):
+                if job.mode in (MODE_SALE, MODE_OBSERVE) and self.policy.turbo_sale:
+                    # 极速开售：常规串行轮询按“冲刺周期 / 站点组合数”分摊请求间距；
+                    # 边界阶段另走多条独立探测连接（见 _maybe_run_boundary_burst）。
+                    route_count = max(1, len(job.target.route_options()))
+                    sale_interval = float(self.policy.sale_interval)
+                    background = max(
+                        TURBO_MIN_REQUEST_GAP,
+                        sale_interval * TURBO_BACKGROUND_FACTOR / route_count,
+                    )
+                    return RailSession(
+                        cookie,
+                        background_interval=background,
+                        transaction_interval=max(
+                            0.01, float(self.policy.turbo_transaction_gap),
+                        ),
+                    )
                 background = self.policy.poll_interval * 0.6
-                if job.mode == MODE_SALE:
+                if job.mode in (MODE_SALE, MODE_OBSERVE):
                     # 开售冲刺/预热节奏不受用户为普通监控设置的较大轮询周期拖慢；
                     # 循环本身的 3 秒下限和固定节奏仍然生效。
                     background = min(
@@ -350,7 +154,70 @@ class AccountRunner:
         self._sale_epoch: Optional[float] = None
         self._sale_start_logged = False
         self._sale_end_logged = False
-        self.timeline = RunTimeline(self._log, lambda: self.clock.now())
+        self._risk_cooldown_until = 0.0
+        self._challenge_cooldown_until = 0.0
+        self._turbo_round_index = 0
+        self._boundary_burst_done = False
+        self._burst_sessions = []
+        self._burst_sessions_ready = False
+        self.account = job.account_name
+        self.target = job.target
+        self.mode = job.mode
+        # 遥测：默认使用 configure_logging() 配置的进程级本地写入器；测试可显式传 False 关闭。
+        self._telemetry = get_telemetry() if telemetry is None else (telemetry or None)
+        self._run_id = "r_" + uuid.uuid4().hex[:8]
+        self._version = get_version()
+        self._experiment_tag = " ".join(
+            str(getattr(job, "experiment_tag", "") or "").split()
+        )[:60]
+        self._telemetry_config = self._build_telemetry_config()
+        self._telemetry_config_hash = stable_config_hash(self._telemetry_config)
+        planned_probes = int(round(
+            (TURBO_BURST_BEFORE + TURBO_BURST_AFTER) / TURBO_BURST_STAGGER
+        )) + 1
+        self._telemetry_state = {
+            "clock": {
+                "coarse_offset_ms": None, "precise_offset_ms": None,
+                "precise_gap_ms": None, "rtt_median_ms": None,
+                "uncertainty_ms": None, "precise_used": False,
+                "precise_samples": 0, "precise_total_records": 0,
+                "precise_errors": 0, "precise_attempts": 0,
+                "precise_method": None,
+            },
+            "boundary_burst": {
+                "enabled": False, "connections": 0, "stagger_ms": None,
+                "planned_probes": planned_probes, "probes_started": 0,
+                "hit": False, "hit_probe_index": None, "hit_slot": None,
+                "errors": 0, "rate_limited": 0, "skipped_reason": None,
+                "aborted": None,
+            },
+            "poll": {
+                "rounds": 0, "queries": 0, "rate_limited": 0,
+                "auth_failures": 0, "other_errors": 0, "challenges": 0,
+            },
+            "order": {
+                "hit_at_sale_offset_ms": None, "hit_train": None,
+                "hit_from": None, "hit_to": None, "hit_seat": None,
+                "confirm_ms": None, "ordered": False, "outcome": None,
+                "failure_reason": None, "attempts": 0, "would_hit": False,
+            },
+            "first_bookable_sale_offset_ms": None,
+            "last_removed": None, "last_eligible": None,
+            "last_waitlist": None, "last_page_count": None,
+            "last_ignored_count": None,
+            "last_error": None, "state_changes": 0, "risk_events": 0,
+            "_order_started_mono": None,
+        }
+        self._telemetry_poll_pending = {
+            "rounds": 0, "queries": 0, "rate_limited": 0, "other_errors": 0,
+        }
+        self._telemetry_last_train_signature = None
+        self._telemetry_last_train_snapshot = {}
+        self._telemetry_session_snapshot = {}
+        self.timeline = RunTimeline(
+            self._log, lambda: self.clock.now(),
+            sink=self._telemetry_timeline_sink if self._telemetry is not None else None,
+        )
         self._query_url: Optional[str] = None
         self._prefetched_baseline: Optional[frozenset[str]] = None
         self._passenger_precheck: Optional[dict] = None
@@ -362,6 +229,7 @@ class AccountRunner:
         self._recovery_key = "recovery:" + job.job_id
 
     def _log(self, level: int, message: str, *args) -> None:
+        # 候补相关日志每次运行最多保留 5 条，避免持续刷屏；状态/电话通知另有次数限制。
         if "候补" in str(message) or any("候补" in str(arg) for arg in args):
             if self._waitlist_log_count >= 5:
                 return
@@ -377,113 +245,34 @@ class AccountRunner:
             logger.debug("状态回调异常", exc_info=True)
 
     def run(self) -> RunOutcome:
-        buying_mode = self.mode in (MODE_BUY, MODE_VALIDATE, MODE_SALE)
+        buying_mode = self.mode in (MODE_BUY, MODE_VALIDATE, MODE_SALE, MODE_OBSERVE)
         outcome = None
+        started_wall = time.time()
+        started_mono = time.monotonic()
         with keep_system_awake(buying_mode) as awake:
             self.timeline.mark(
                 "run_start", mode=self.mode, awake_guard=awake,
             )
             try:
                 outcome = self._run_impl()
+            except BaseException as exc:
+                self._telemetry_state["last_error"] = exc.__class__.__name__
+                raise
             finally:
-                self.timeline.mark("run_finish")
+                ended_wall = time.time()
                 try:
-                    summary = self._build_battle_report(outcome)
-                    if outcome is not None and summary:
-                        outcome = replace(outcome, battle_report=summary)
-                except Exception:
-                    pass
+                    self.timeline.mark("run_finish")
+                finally:
+                    try:
+                        summary = self._emit_run_summary(
+                            outcome, started_wall, ended_wall,
+                            (time.monotonic() - started_mono) * 1000.0,
+                        )
+                        if outcome is not None and summary:
+                            outcome = replace(outcome, battle_report=summary)
+                    except Exception:
+                        pass
             return outcome
-
-    def _build_battle_report(self, outcome: RunOutcome) -> Optional[dict]:
-        """公共版轻量战报摘要：HTTP 请求统计 + 轮询漏斗/候补数量（不写遥测文件）。"""
-        if outcome is None:
-            return None
-        metrics = dict(self._request_metrics_snapshot or {})
-        stats = self._run_stats
-        session_requests = int(metrics.get("total", 0) or 0)
-        return {
-            "mode": self.mode,
-            "sale_at": (
-                format_china_time(self._sale_epoch) if self._sale_epoch is not None else None
-            ),
-            "poll": {
-                "rounds": int(stats.get("rounds", 0) or 0),
-                "queries": int(stats.get("queries", 0) or 0),
-                "rate_limited": int(stats.get("rate_limited", 0) or 0),
-                "auth_failures": int(stats.get("auth_failures", 0) or 0),
-                "other_errors": int(stats.get("other_errors", 0) or 0),
-                "challenges": 0,
-                "session": metrics,
-            },
-            "boundary_burst": {},
-            "precise_clock_records": 0,
-            "session_requests": session_requests,
-            "extra_probe_requests": 0,
-            "total_requests": session_requests,
-            "last_eligible": stats.get("last_eligible"),
-            "last_waitlist": stats.get("last_waitlist"),
-            "last_removed": stats.get("last_removed") or {},
-            "order": {"would_hit": False},
-            "risk_events": int(stats.get("risk_events", 0) or 0),
-            "outcome": outcome.kind,
-            "message": redact_text(getattr(outcome, "message", "") or ""),
-        }
-
-    # ---------------- 同行人防重护栏 ----------------
-
-    def _journey_fields(self, hit=None) -> dict:
-        hit = hit or {}
-        return {
-            "train_code": str(hit.get("train_code") or ""),
-            "travel_date": str(self.target.train_date or ""),
-            "depart_time": str(hit.get("start_time") or ""),
-            "arrive_time": str(hit.get("arrive_time") or ""),
-            "duration": str(hit.get("duration") or ""),
-        }
-
-    def _claim_passenger_conflict(self, hit):
-        guard = getattr(self, "conflict_guard", None)
-        if guard is None or self.mode not in (MODE_BUY, MODE_SALE):
-            return ("ok", "")
-        return guard.claim(self.account, self.target.passengers, self.target.train_date, hit)
-
-    def _settle_passenger_conflict(self, outcome) -> None:
-        guard = getattr(self, "conflict_guard", None)
-        if guard is None or self.mode not in (MODE_BUY, MODE_SALE):
-            return
-        if outcome is None:
-            guard.release(self.account)
-            return
-        if outcome.kind == OUTCOME_ORDERED:
-            if not guard.mark_ordered(self.account):
-                guard.remember_existing(
-                    self.account, self.target.passengers, self.target.train_date,
-                    state="ordered", train_code=str(getattr(outcome, "train_code", "") or ""),
-                )
-        elif outcome.kind == OUTCOME_UNCERTAIN:
-            if not guard.mark_unknown(self.account):
-                guard.remember_existing(
-                    self.account, self.target.passengers, self.target.train_date,
-                    state="unknown", train_code=str(getattr(outcome, "train_code", "") or ""),
-                )
-        else:
-            guard.release(self.account)
-
-    def _remember_recovered_conflict(self, outcome) -> None:
-        guard = getattr(self, "conflict_guard", None)
-        if guard is None or self.mode not in (MODE_BUY, MODE_SALE) or outcome is None:
-            return
-        if outcome.kind == OUTCOME_ORDERED:
-            guard.remember_existing(
-                self.account, self.target.passengers, self.target.train_date,
-                state="ordered", train_code=str(getattr(outcome, "train_code", "") or ""),
-            )
-        elif outcome.kind == OUTCOME_UNCERTAIN:
-            guard.remember_existing(
-                self.account, self.target.passengers, self.target.train_date,
-                state="unknown", train_code=str(getattr(outcome, "train_code", "") or ""),
-            )
 
     def _run_impl(self) -> RunOutcome:
         if self.mode in (MODE_BUY, MODE_VALIDATE, MODE_SALE) and not self.target.passengers:
@@ -513,12 +302,13 @@ class AccountRunner:
                 recovered = self._recover_unresolved(sess, unresolved)
                 self._remember_recovered_conflict(recovered)
                 return recovered
-            if self.mode == MODE_SALE:
+            if self.mode in (MODE_SALE, MODE_OBSERVE):
                 prepared = self._prepare_sale(sess)
                 if prepared is not None:
                     return prepared
             return self._poll_loop(sess)
         except AuthExpired as exc:
+            self._telemetry_state["last_error"] = "auth_expired"
             self._log(logging.ERROR, "登录态失效：%s；任务已停止，请重新扫码登录", redact_text(exc))
             self._emit_status("登录失效", "请重新扫码登录")
             if unresolved is not None:
@@ -532,6 +322,12 @@ class AccountRunner:
                 return outcome
             return RunOutcome(OUTCOME_AUTH, message=str(exc))
         except Exception as exc:
+            self._telemetry_state["last_error"] = (
+                "rate_limited_429" if isinstance(exc, RateLimited)
+                else "protocol_changed" if isinstance(exc, ProtocolChanged)
+                else "auth_expired" if isinstance(exc, AuthExpired)
+                else exc.__class__.__name__
+            )
             self._log(logging.ERROR, "任务异常退出：%s: %s", exc.__class__.__name__, redact_text(exc))
             self._emit_status("异常", "%s: %s" % (exc.__class__.__name__, redact_text(exc)))
             if unresolved is not None:
@@ -546,10 +342,10 @@ class AccountRunner:
             return RunOutcome(OUTCOME_ERROR, message=redact_text(exc))
         finally:
             self.gate.remove_pending_recovery(self._recovery_key)
+            self._close_burst_sessions()
             if sess is not None:
                 try:
-                    if hasattr(sess, "request_metrics"):
-                        self._request_metrics_snapshot = dict(sess.request_metrics())
+                    self._telemetry_session_snapshot = self._telemetry_session_metrics(sess)
                 except Exception:
                     pass
                 try:
@@ -636,6 +432,10 @@ class AccountRunner:
         passenger_count = max(1, len(self.target.passengers)) if self.mode != MODE_WATCH else 1
         last_hit_key = None
         last_hit_notice = 0.0
+        observed_hits = 0
+        observed_train = ""
+        observed_seat = ""
+        observed_seen = set()
         last_waitlist_key = None
         last_waitlist_notice = 0.0
         waitlist_notified = False
@@ -650,11 +450,36 @@ class AccountRunner:
             )
 
         while not self.stop_event.is_set() and attempt < max_retry:
+            if self._observe_auto_stop_due():
+                self._log(
+                    logging.INFO,
+                    "只读观测自动结束：开售窗口 + %.0f 秒数据收集已完成",
+                    OBSERVE_AUTO_STOP_TAIL_SECONDS,
+                )
+                return RunOutcome(
+                    OUTCOME_EXHAUSTED,
+                    message="只读观测窗口结束（开售窗口+30秒自动停止）",
+                    observed_hits=observed_hits,
+                    observed_train=observed_train,
+                    observed_seat=observed_seat,
+                )
             round_started_mono = time.monotonic()
             first_send_mono = None
             periodic_delay = False
             attempt += 1
-            self._run_stats["rounds"] = int(self._run_stats.get("rounds", 0) or 0) + 1
+            round_queries = 0
+            round_rl = 0
+            round_err = 0
+            round_removed = None
+            round_eligible = None
+            round_waitlist = None
+            round_page_count = None
+            round_ignored_count = None
+            if self._telemetry is not None:
+                self._telemetry_state["poll"]["rounds"] += 1
+            turbo_round = self._turbo_sale_active()
+            if turbo_round:
+                self._turbo_round_index += 1
             delay = None
             if self.gate.enabled and self.gate.status in ("won", "unknown"):
                 break
@@ -667,20 +492,46 @@ class AccountRunner:
                     (option.from_code.upper(), option.to_code.upper()): option
                     for option in route_options
                 }
+                if turbo_round and not self._boundary_burst_done:
+                    burst = self._maybe_run_boundary_burst(
+                        sess, route_options, allowed_routes, passenger_count,
+                    )
+                    if burst is not None:
+                        return burst["outcome"]
+                    if self.stop_event.is_set():
+                        break
                 # 监控模式不产生订单，可按响应覆盖跳过重复站点请求；
                 # 购买/开售/校验模式保留逐组合查询，确保使用匹配站点的 secretStr。
                 collector = RouteTicketCollector(
-                    route_options, dedupe_queries=(self.mode == MODE_WATCH),
+                    route_options, dedupe_queries=(self.mode in (MODE_WATCH, MODE_OBSERVE)),
                 )
+                # 极速开售：主站组合每轮都查；备用组合每 TURBO_BACKUP_EVERY 轮查一次
+                # （开售冲刺第一轮必查备选）。若某轮响应里出现命中但凭证来自尚未查询的
+                # 备选组合，则立即补查该组合拿到匹配 secretStr 后再下单，保证正确性。
+                turbo_planned = None
+                if turbo_round:
+                    include_backups = (
+                        self._turbo_round_index % TURBO_BACKUP_EVERY == 1
+                    )
+                    turbo_planned = [route_options[0]]
+                    if include_backups:
+                        turbo_planned.extend(route_options[1:])
                 while True:
-                    pending = collector.pending_routes()
-                    if not pending:
-                        break
-                    route = pending[0]
+                    if turbo_planned is not None:
+                        if not turbo_planned:
+                            break
+                        route = turbo_planned.pop(0)
+                    else:
+                        pending = collector.pending_routes()
+                        if not pending:
+                            break
+                        route = pending[0]
                     if not query_url:
                         query_url = discover_query_path(sess)
                         self._query_url = query_url
-                    self._run_stats["queries"] = int(self._run_stats.get("queries", 0) or 0) + 1
+                    if self._telemetry is not None:
+                        round_queries += 1
+                        self._telemetry_state["poll"]["queries"] += 1
                     tickets, c_url = query(
                         sess, self.target.train_date, route.from_code, route.to_code, query_url
                     )
@@ -700,8 +551,44 @@ class AccountRunner:
                             query_url = candidate
                             self._query_url = candidate
                     collector.add(route, tickets)
+                    if turbo_planned is not None:
+                        # 一旦候选取自成匹配已查询组合的响应，就没有必要再查备选组合，
+                        # 立即结束本轮去走下单链路（省去备选请求的间隔与 RTT）。
+                        early_hit, _early_seat = pick(
+                            collector.tickets(), self.target.trains, self.target.seats,
+                            passenger_count=passenger_count,
+                            exclude_trains=self.target.exclude_trains,
+                            train_types=self.target.train_types,
+                            depart_from=self.target.depart_from,
+                            depart_to=self.target.depart_to,
+                            arrive_from=self.target.arrive_from,
+                            arrive_to=self.target.arrive_to,
+                            sort_by=self.target.sort_by,
+                        )
+                        if early_hit:
+                            actual_codes = (
+                                str(early_hit.get("from_code") or "").strip().upper(),
+                                str(early_hit.get("to_code") or "").strip().upper(),
+                            )
+                            matched = allowed_routes.get(actual_codes)
+                            if matched is not None:
+                                matched_pair = (
+                                    matched.from_code.upper(), matched.to_code.upper(),
+                                )
+                                if matched_pair in collector.queried_routes:
+                                    break
+                                planned_pairs = {
+                                    (item.from_code.upper(), item.to_code.upper())
+                                    for item in turbo_planned
+                                }
+                                if matched_pair not in planned_pairs:
+                                    # 需要匹配站点的 secretStr：把该备选组合插到最前立即查询。
+                                    turbo_planned.insert(0, matched)
                 allowed_tickets = collector.tickets()
                 ignored_count = collector.ignored_count
+                round_page_count = len(allowed_tickets)
+                round_ignored_count = ignored_count
+                self._telemetry_maybe_emit_train_state(allowed_tickets)
                 skipped_routes = collector.skipped_routes()
                 self.timeline.mark(
                     "round_routes", level=logging.DEBUG, attempt=attempt,
@@ -739,6 +626,20 @@ class AccountRunner:
                         str(hit.get("to_code") or "").strip().upper(),
                     )
                     matched_route = allowed_routes[actual_codes]
+                    if self._telemetry is not None:
+                        offset_ms = self._telemetry_sale_offset_ms()
+                        order_st = self._telemetry_state["order"]
+                        if not order_st.get("would_hit"):
+                            order_st.update({
+                                "hit_train": hit.get("train_code"),
+                                "hit_seat": seat,
+                                "hit_from": actual_codes[0],
+                                "hit_to": actual_codes[1],
+                                "hit_at_sale_offset_ms": offset_ms,
+                                "would_hit": True,
+                            })
+                        if self._telemetry_state["first_bookable_sale_offset_ms"] is None:
+                            self._telemetry_state["first_bookable_sale_offset_ms"] = offset_ms
                 failures = 0
                 rate_limit_streak = 0
                 if not hit:
@@ -757,6 +658,12 @@ class AccountRunner:
                         arrive_to=self.target.arrive_to,
                         sort_by=self.target.sort_by,
                     )
+                    round_removed = dict(report.get("removed") or {})
+                    round_eligible = max(
+                        0, int(report.get("total", 0) or 0)
+                        - sum(int(v or 0) for v in round_removed.values()),
+                    )
+                    round_waitlist = len(waitlist_matches)
                     diagnosis = no_hit_reason_text(report)
                     # 指定了优先车次时，再按“其余条件不变、放开名单”查一遍：
                     # 告诉用户是否只是被优先名单挡住，或哪些窗格排掉了邻车。
@@ -800,21 +707,11 @@ class AccountRunner:
                         diagnosis = "无符合条件且可直接购买的车次"
                     # 开售前返回的仍是未开售/历史库存，可展示筛选原因，但不据此提示候补。
                     waitlist_phase_ok = (
-                        self.mode != MODE_SALE or self._sale_epoch is None
+                        self.mode not in (MODE_SALE, MODE_OBSERVE) or self._sale_epoch is None
                         or self.clock.now() >= self._sale_epoch
                     )
                     if not waitlist_phase_ok:
                         waitlist_matches = []
-                    round_removed = dict(report.get("removed") or {})
-                    round_eligible = max(
-                        0, int(report.get("total", 0) or 0)
-                        - sum(int(v or 0) for v in round_removed.values()),
-                    )
-                    self._run_stats.update({
-                        "last_removed": round_removed,
-                        "last_eligible": round_eligible,
-                        "last_waitlist": len(waitlist_matches),
-                    })
                     waitlist_note = ""
                     if waitlist_matches:
                         waitlist_note = "，可候补 %d 个组合（需在12306手动提交）" % len(waitlist_matches)
@@ -866,7 +763,7 @@ class AccountRunner:
                             last_waitlist_notice = now_mono
                             waitlist_notified = True
                     if (
-                        self.mode == MODE_SALE and self._sale_epoch is not None
+                        self.mode in (MODE_SALE, MODE_OBSERVE) and self._sale_epoch is not None
                         and self.clock.now() < self._sale_epoch
                     ):
                         self._emit_status(
@@ -888,7 +785,7 @@ class AccountRunner:
                         )
                     # 开售前待命查询只用于覆盖临界时刻，不消耗 max_retry 次数。
                     if (
-                        self.mode == MODE_SALE and self._sale_epoch is not None
+                        self.mode in (MODE_SALE, MODE_OBSERVE) and self._sale_epoch is not None
                         and self.clock.now() < self._sale_epoch
                     ):
                         attempt = max(0, attempt - 1)
@@ -912,29 +809,51 @@ class AccountRunner:
                     )
                     if route_changed:
                         hit_detail = "实际 %s · %s" % (route_label, hit_detail)
+                    observe_mode = (self.mode == MODE_OBSERVE)
                     self._emit_status(
-                        "命中余票", hit_detail,
+                        "只读观测命中" if observe_mode else "命中余票",
+                        hit_detail + ("（未下单）" if observe_mode else ""),
                     )
                     signature = (hit.get("train_code"), hit.get("start_time"), seat, route_label)
                     now = time.monotonic()
                     if signature != last_hit_key or now - last_hit_notice >= self.policy.hit_notice_interval:
-                        self._log(
-                            logging.INFO, "命中 %s（%s）开车 %s %s 余票 %s",
-                            hit.get("train_code"), route_label, hit.get("start_time"), seat, count_text,
-                        )
-                        if self.mode == MODE_WATCH and signature != last_hit_key:
-                            self.notifier.send(
-                                "12306 有余票",
-                                "%s%s %s\n%s 开车 %s %s 余票 %s"
-                                % (
-                                    route_label, "（备选站点）" if route_changed else "",
-                                    self.target.train_date, hit.get("train_code"),
-                                    hit.get("start_time"), seat, count_text,
-                                ),
+                        if observe_mode:
+                            self._log(
+                                logging.INFO,
+                                "【只读观测·不下单】命中 %s（%s）开车 %s %s 余票 %s；仅记录 would_hit，不创建订单",
+                                hit.get("train_code"), route_label, hit.get("start_time"),
+                                seat, count_text,
                             )
+                            self.timeline.mark(
+                                "would_hit", train_code=hit.get("train_code"),
+                                seat=seat, route=route_label, count=count_text,
+                                source="poll",
+                            )
+                            observed_key = (hit.get("train_code"), seat, route_label)
+                            if observed_key not in observed_seen:
+                                observed_seen.add(observed_key)
+                                observed_hits += 1
+                                observed_train = str(hit.get("train_code") or "")
+                                observed_seat = str(seat or "")
+                        else:
+                            self._log(
+                                logging.INFO, "命中 %s（%s）开车 %s %s 余票 %s",
+                                hit.get("train_code"), route_label, hit.get("start_time"), seat, count_text,
+                            )
+                            # 仅常驻监控模式发送“有余票”；真实/开售抢票由订单结果统一通知，避免重复。
+                            if self.mode == MODE_WATCH and signature != last_hit_key:
+                                self.notifier.send(
+                                    "12306 有余票",
+                                    "%s%s %s\n%s 开车 %s %s 余票 %s"
+                                    % (
+                                        route_label, "（备选站点）" if route_changed else "",
+                                        self.target.train_date, hit.get("train_code"),
+                                        hit.get("start_time"), seat, count_text,
+                                    ),
+                                )
                         last_hit_key = signature
                         last_hit_notice = now
-                    if self.mode == MODE_WATCH:
+                    if self.mode in (MODE_WATCH, MODE_OBSERVE):
                         delay = self._poll_period()
                         periodic_delay = True
                     else:
@@ -964,6 +883,7 @@ class AccountRunner:
                                     outcome = self._execute_order(sess, hit, seat, route=matched_route)
                                 finally:
                                     self._settle_passenger_conflict(outcome)
+                                self._telemetry_order_outcome(outcome)
                                 if outcome.kind == OUTCOME_RETRYABLE:
                                     delay = self._poll_period()
                                     periodic_delay = True
@@ -984,12 +904,13 @@ class AccountRunner:
                                         self.stop_event.set()
                                     return outcome
             except AuthExpired as exc:
-                self._run_stats["auth_failures"] = int(self._run_stats.get("auth_failures", 0) or 0) + 1
+                self._telemetry_note_error("auth_expired")
                 self._log(logging.ERROR, "登录态失效：%s；任务已停止，请重新登录", redact_text(exc))
                 return RunOutcome(OUTCOME_AUTH, message=str(exc))
             except EndpointUnavailable as exc:
                 failures += 1
-                self._run_stats["other_errors"] = int(self._run_stats.get("other_errors", 0) or 0) + 1
+                round_err += 1
+                self._telemetry_note_error("endpoint_unavailable")
                 query_url = None
                 self._query_url = None
                 delay = self._backoff_delay(failures)
@@ -997,37 +918,68 @@ class AccountRunner:
             except RateLimited as exc:
                 rate_limit_streak += 1
                 failures += 1
-                self._run_stats["rate_limited"] = int(self._run_stats.get("rate_limited", 0) or 0) + 1
-                self._run_stats["risk_events"] = int(self._run_stats.get("risk_events", 0) or 0) + 1
+                round_rl += 1
+                self._telemetry_note_error("rate_limited_429")
                 if rate_limit_streak >= 3:
                     query_url = None
                     self._query_url = None
                 retry_after = max(0.0, float(exc.retry_after or 0.0))
                 delay = max(retry_after, self._backoff_delay(failures))
+                self._note_turbo_backoff(delay)
                 self._log(
                     logging.WARNING, "请求被限流/无数据：%s；退避 %.1f 秒",
                     redact_text(exc), delay,
                 )
             except (TransientNetworkError, ProtocolChanged) as exc:
                 failures += 1
-                self._run_stats["other_errors"] = int(self._run_stats.get("other_errors", 0) or 0) + 1
-                if isinstance(exc, ProtocolChanged):
+                round_err += 1
+                is_protocol = isinstance(exc, ProtocolChanged)
+                message = str(exc)
+                is_challenge = bool(
+                    is_protocol and any(
+                        token in message for token in ("HTML", "登录", "页面")
+                    )
+                )
+                self._telemetry_note_error(
+                    "challenge_seen" if is_challenge
+                    else ("protocol_changed" if is_protocol else "transient_network")
+                )
+                if is_protocol:
                     query_url = None
                     self._query_url = None
-                    self._run_stats["risk_events"] = int(self._run_stats.get("risk_events", 0) or 0) + 1
                 delay = self._backoff_delay(failures)
-                self._log(logging.WARNING, "查询暂时失败：%s；退避 %.1f 秒", redact_text(exc), delay)
+                if is_protocol:
+                    self._note_turbo_backoff(delay, challenge=is_challenge)
+                if is_challenge:
+                    self._log(
+                        logging.WARNING,
+                        "疑似风控/验证页面（HTML 而非业务 JSON）：%s；退避 %.1f 秒并暂停极速节奏",
+                        redact_text(exc), delay,
+                    )
+                else:
+                    self._log(logging.WARNING, "查询暂时失败：%s；退避 %.1f 秒", redact_text(exc), delay)
             except BusinessRejected as exc:
                 failures += 1
-                self._run_stats["other_errors"] = int(self._run_stats.get("other_errors", 0) or 0) + 1
+                round_err += 1
+                self._telemetry_note_error("business_rejected")
                 delay = self._backoff_delay(failures)
+                self._note_turbo_backoff(delay)
                 self._log(logging.WARNING, "查询业务失败：%s", redact_text(exc))
             except TicketError as exc:
                 failures += 1
-                self._run_stats["other_errors"] = int(self._run_stats.get("other_errors", 0) or 0) + 1
+                round_err += 1
+                self._telemetry_note_error(exc.__class__.__name__.lower())
                 delay = self._backoff_delay(failures)
                 self._log(logging.WARNING, "本轮查询失败：%s", redact_text(exc))
 
+            if round_rl == 0 and round_err == 0:
+                self._telemetry_state["last_error"] = None
+            self._telemetry_poll_round(
+                sess, round_queries, round_rl, round_err,
+                removed=round_removed, eligible=round_eligible,
+                waitlist=round_waitlist, page_count=round_page_count,
+                ignored_count=round_ignored_count,
+            )
             if attempt >= max_retry:
                 break
             if delay is None:
@@ -1050,6 +1002,13 @@ class AccountRunner:
                     "backoff_wait", level=logging.DEBUG, attempt=attempt,
                     wait=wait_seconds,
                 )
+            if self.mode == MODE_OBSERVE:
+                auto_stop_epoch = self._observe_auto_stop_epoch()
+                if auto_stop_epoch is not None:
+                    remaining = auto_stop_epoch - float(self.clock.now())
+                    if remaining <= 0:
+                        continue
+                    wait_seconds = min(wait_seconds, max(0.0, remaining))
             if self.stop_event.wait(wait_seconds):
                 break
 
@@ -1061,12 +1020,566 @@ class AccountRunner:
             if self.gate.enabled and self.gate.status == "won":
                 return RunOutcome(OUTCOME_STOPPED, message="其他账号已成功")
             return RunOutcome(OUTCOME_STOPPED, message="已停止")
-        return RunOutcome(OUTCOME_EXHAUSTED, message="达到最大轮询次数")
+        return RunOutcome(
+            OUTCOME_EXHAUSTED, message="达到最大轮询次数",
+            observed_hits=observed_hits, observed_train=observed_train,
+            observed_seat=observed_seat,
+        )
 
     def _normal_delay(self) -> float:
         low = 1.0 - self.policy.jitter / 2.0
         high = 1.0 + self.policy.jitter / 2.0
         return self.policy.poll_interval * random.uniform(low, high)
+
+    def _turbo_sale_active(self) -> bool:
+        return bool(
+            self.mode in (MODE_SALE, MODE_OBSERVE)
+            and getattr(self.policy, "turbo_sale", False)
+        )
+
+    def _observe_auto_stop_epoch(self):
+        if self.mode != MODE_OBSERVE or self._sale_epoch is None:
+            return None
+        try:
+            return (
+                float(self._sale_epoch)
+                + float(self.policy.sale_window_seconds)
+                + OBSERVE_AUTO_STOP_TAIL_SECONDS
+            )
+        except Exception:
+            return None
+
+    def _observe_auto_stop_due(self) -> bool:
+        epoch = self._observe_auto_stop_epoch()
+        if epoch is None:
+            return False
+        try:
+            return float(self.clock.now()) >= epoch
+        except Exception:
+            return False
+
+    def _note_turbo_backoff(self, delay: float, *, challenge: bool = False) -> None:
+        """极速开售遇到限流/异常后，除立即退避外再保持一段慢速冷却。
+
+        challenge=True 表示收到 HTML 验证/风控页（ProtocolChanged）而非普通网络异常：
+        额外延长冷却，期间 _poll_period 退回常规 poll_interval 节奏。
+        """
+        if not self._turbo_sale_active():
+            return
+        hold = max(0.0, float(delay)) + TURBO_RISK_HOLD_SECONDS
+        self._risk_cooldown_until = max(self._risk_cooldown_until, time.monotonic() + hold)
+        if challenge:
+            self._challenge_cooldown_until = max(
+                self._challenge_cooldown_until,
+                time.monotonic() + hold + TURBO_CHALLENGE_EXTRA_SECONDS,
+            )
+
+    # ---------------- 本地结构化遥测（旁路，不影响主流程） ----------------
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+    # ---------------- 开售边界精确探测 ----------------
+
+    @staticmethod
+    def _close_probe_session(sess) -> None:
+        try:
+            if sess is not None and hasattr(sess, "close"):
+                sess.close()
+        except Exception:
+            pass
+
+    def _new_probe_sessions(self, sess, count: int):
+        """用同一账号 Cookie 创建独立长连接会话；不影响主轮询会话的节流参数。"""
+        try:
+            cookie = sess.cookie_header() if hasattr(sess, "cookie_header") else self.job.cookie
+        except Exception:
+            cookie = self.job.cookie
+        sessions = []
+        for _ in range(max(0, int(count))):
+            try:
+                extra = self.session_factory(cookie)
+            except Exception as exc:
+                self._log(logging.WARNING, "创建边界探测连接失败：%s", redact_text(exc))
+                break
+            try:
+                if hasattr(extra, "background_interval"):
+                    extra.background_interval = TURBO_BURST_SESSION_GAP
+            except Exception:
+                pass
+            sessions.append(extra)
+        return sessions
+
+    def _close_burst_sessions(self, keep=None) -> None:
+        for extra in list(self._burst_sessions):
+            if extra is not keep:
+                self._close_probe_session(extra)
+        self._burst_sessions = [] if keep is None else [keep]
+
+    def _refine_server_clock(self, sess, sale_epoch: float) -> None:
+        """极速开售：粗校时后用 4 条独立连接采样 HTTP Date 秒翻转边界做精确校时。"""
+        if not self._turbo_sale_active() or not hasattr(self.clock, "sync_precise"):
+            return
+        remaining = sale_epoch - self.clock.now()
+        if remaining < 5.0:
+            self._log(logging.INFO, "距开售不足 5 秒，跳过精确校时，沿用粗校时")
+            self.timeline.mark("clock_precise_skipped", remaining=remaining)
+            return
+        extras = self._new_probe_sessions(sess, TURBO_BURST_CONNECTIONS)
+        try:
+            if len(extras) < 2:
+                self._log(logging.WARNING, "精确校时跳过：可用探测连接不足 2 条")
+                return
+            now_wall = time.time()
+            # 只给“自适应重试”设墙钟截止：临近开售不足时不再多等一轮，首轮仍照常尝试。
+            deadline_wall = now_wall + max(0.0, (sale_epoch - now_wall) - 1.5)
+            offset = self.clock.sync_precise(
+                extras, max_attempts=2, deadline_wall=deadline_wall,
+            )
+            info = dict(getattr(self.clock, "precise_info", {}) or {})
+            gap_ms = float(info.get("gap", 0.0) or 0.0) * 1000.0
+            rtt_ms = float(info.get("rtt", 0.0) or 0.0) * 1000.0
+            unc = float(getattr(self.clock, "uncertainty", 0.0) or 0.0)
+            samples = int(info.get("samples", 0) or 0)
+            method = str(info.get("method", "midpoint"))
+            attempts = int(info.get("attempts", 1) or 1)
+            self._log(
+                logging.INFO,
+                "精确校时完成：本机偏差 %+.3f 秒，秒翻转包围间隔 %.1f ms，RTT 中位 %.1f ms，"
+                "有效样本 %d 个，理论误差 ±%.3f 秒（尝试 %d 次，估计方式=%s）",
+                offset, gap_ms, rtt_ms, samples, unc, attempts, method,
+            )
+            self.timeline.mark(
+                "clock_precise_done", offset=float(offset), gap_ms=gap_ms,
+                rtt_ms=rtt_ms, uncertainty=unc, samples=samples,
+                total_records=int(info.get("total_records", 0) or 0),
+                errors=int(info.get("errors", 0) or 0),
+                attempts=attempts, method=method,
+            )
+        except Exception as exc:
+            self._log(logging.WARNING, "精确校时失败，沿用粗校时：%s", redact_text(exc))
+            self.timeline.mark(
+                "clock_precise_failed", level=logging.WARNING,
+                error=exc.__class__.__name__,
+            )
+        finally:
+            for extra in extras:
+                self._close_probe_session(extra)
+
+    def _precise_wait_until(self, target_mono: float, stop_event: threading.Event) -> bool:
+        """毫秒级等待到单调时钟目标；被 stop_event 或 runner.stop_event 打断返回 False。"""
+        deadline = float(target_mono)
+        while True:
+            if stop_event.is_set() or self.stop_event.is_set():
+                return False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return True
+            if remaining > 0.012:
+                time.sleep(min(remaining - 0.010, 0.02))
+            else:
+                while time.monotonic() < deadline:
+                    if stop_event.is_set() or self.stop_event.is_set():
+                        return False
+                return True
+
+    def _prepare_burst_sessions(self, sess):
+        if self._burst_sessions_ready:
+            return self._burst_sessions
+        self._burst_sessions_ready = True
+        extras = self._new_probe_sessions(sess, TURBO_BURST_CONNECTIONS)
+        # 4 条连接并行预热，且总等待时间不得超过“预热门槛到边界前 0.6 秒”的预算；
+        # 避免逐条串行预热在网络慢时把整个边界 burst 拖到开售后（2026-12-20 实盘 5.67s 教训）。
+        results = [None] * len(extras)
+        errors = {}
+
+        def _warm(index: int, extra) -> None:
+            try:
+                if hasattr(extra, "get"):
+                    discover_query_path(extra)
+                    results[index] = True
+                else:
+                    results[index] = False
+            except Exception as exc:
+                results[index] = False
+                errors[index] = exc
+
+        threads = [
+            threading.Thread(target=_warm, args=(index, extra), daemon=True)
+            for index, extra in enumerate(extras)
+        ]
+        for thread in threads:
+            thread.start()
+        budget = max(
+            0.2,
+            float(TURBO_BURST_PREWARM_LEAD) + float(TURBO_BURST_BEFORE) - 0.6,
+        )
+        deadline = time.monotonic() + budget
+        for thread in threads:
+            thread.join(max(0.0, deadline - time.monotonic()))
+        ready = []
+        finished_failed = []
+        late_dropped = 0
+        for index, extra in enumerate(extras):
+            alive = threads[index].is_alive()
+            if not alive and results[index] is True:
+                ready.append(extra)
+            elif not alive:
+                finished_failed.append(extra)
+                if index in errors:
+                    self._log(
+                        logging.WARNING, "边界探测连接 %d 预热失败：%s",
+                        index + 1, redact_text(errors[index]),
+                    )
+            else:
+                # 超时仍未完成预热的连接不再参与，避免与预热请求并发共用同一 Session。
+                late_dropped += 1
+                self._close_probe_session(extra)
+        warmed = len(ready)
+        chosen = ready if ready else finished_failed
+        for extra in finished_failed:
+            if extra not in chosen:
+                self._close_probe_session(extra)
+        self._burst_sessions = chosen
+        self._log(
+            logging.INFO,
+            "边界探测就绪：采用 %d/%d 条独立连接（预热成功 %d 条，超时丢弃 %d 条），"
+            "错峰间隔 %.0f ms，覆盖开售前 %.2f 秒至开售后 %.2f 秒",
+            len(chosen), len(extras), warmed, late_dropped, TURBO_BURST_STAGGER * 1000.0,
+            TURBO_BURST_BEFORE, TURBO_BURST_AFTER,
+        )
+        self.timeline.mark(
+            "boundary_burst_ready", connections=len(chosen), warmed=warmed,
+            created=len(extras), late_dropped=late_dropped,
+            stagger_ms=TURBO_BURST_STAGGER * 1000.0,
+        )
+        return chosen
+
+    def _run_boundary_burst_probes(
+        self, sessions, primary_route, passenger_count: int, start_mono: float,
+        *, skip_before_mono: float = 0.0,
+    ):
+        """4 条连接按 25ms 错峰发 GET；任意一个有效可购结果出现立即置停止信号。"""
+        target = self.target
+        route_from = primary_route.from_code.upper()
+        route_to = primary_route.to_code.upper()
+        query_url = self._query_url
+        n_sessions = len(sessions)
+        window = TURBO_BURST_BEFORE + TURBO_BURST_AFTER
+        n_probes = int(round(window / TURBO_BURST_STAGGER)) + 1
+        end_mono = start_mono + window
+        stop_probe = threading.Event()
+        hit_event = threading.Event()
+        lock = threading.Lock()
+        state = {"hit": None, "critical": None, "errors": [], "started": 0}
+
+        def _worker(slot: int) -> None:
+            probe_sess = sessions[slot]
+            index = slot
+            while index < n_probes:
+                if stop_probe.is_set() or self.stop_event.is_set():
+                    break
+                target_mono = start_mono + index * TURBO_BURST_STAGGER
+                # 迟到启动时只跳过已过去的时隙，绝不把整个 41 个时隙顺延到开售后。
+                if target_mono < skip_before_mono - 0.004:
+                    index += n_sessions
+                    continue
+                if time.monotonic() > end_mono + 0.05:
+                    break
+                if not self._precise_wait_until(target_mono, stop_probe):
+                    break
+                if time.monotonic() > end_mono + 0.05:
+                    break
+                with lock:
+                    state["started"] += 1
+                try:
+                    tickets, _c_url = query(
+                        probe_sess, target.train_date,
+                        primary_route.from_code, primary_route.to_code, query_url,
+                    )
+                except AuthExpired as exc:
+                    with lock:
+                        if state["critical"] is None:
+                            state["critical"] = exc
+                    stop_probe.set()
+                    hit_event.set()
+                    break
+                except RateLimited as exc:
+                    with lock:
+                        if state["critical"] is None:
+                            state["critical"] = exc
+                    stop_probe.set()
+                    hit_event.set()
+                    break
+                except Exception as exc:
+                    with lock:
+                        state["errors"].append(exc.__class__.__name__)
+                else:
+                    matched_rows = [
+                        ticket for ticket in tickets
+                        if str(ticket.get("from_code") or "").strip().upper() == route_from
+                        and str(ticket.get("to_code") or "").strip().upper() == route_to
+                    ]
+                    if matched_rows:
+                        chosen, chosen_seat = pick(
+                            matched_rows, target.trains, target.seats,
+                            passenger_count=passenger_count,
+                            exclude_trains=target.exclude_trains,
+                            train_types=target.train_types,
+                            depart_from=target.depart_from, depart_to=target.depart_to,
+                            arrive_from=target.arrive_from, arrive_to=target.arrive_to,
+                            sort_by=target.sort_by,
+                        )
+                        if chosen:
+                            with lock:
+                                if state["hit"] is None:
+                                    state["hit"] = {
+                                        "hit": chosen, "seat": chosen_seat,
+                                        "route": primary_route, "session": probe_sess,
+                                        "slot": slot, "probe_index": index,
+                                        "sent_wall": time.time(),
+                                    }
+                            stop_probe.set()
+                            hit_event.set()
+                            break
+                index += n_sessions
+
+        threads = [
+            threading.Thread(target=_worker, args=(slot,), daemon=True)
+            for slot in range(n_sessions)
+        ]
+        for thread in threads:
+            thread.start()
+        while True:
+            if hit_event.wait(timeout=0.015):
+                break
+            if not any(thread.is_alive() for thread in threads):
+                break
+            if time.monotonic() > end_mono + 1.5:
+                stop_probe.set()
+                break
+        return state, threads, stop_probe
+
+    def _maybe_run_boundary_burst(self, sess, route_options, allowed_routes, passenger_count: int):
+        """开售边界 4 连接 25ms 错峰探测；命中即停并立即走原串行下单状态机。"""
+        if not self._turbo_sale_active() or self._sale_epoch is None or self._boundary_burst_done:
+            return None
+        sale_epoch = self._sale_epoch
+        prewarm_start = sale_epoch - TURBO_BURST_BEFORE - TURBO_BURST_PREWARM_LEAD
+        burst_start = sale_epoch - TURBO_BURST_BEFORE
+        burst_end = sale_epoch + TURBO_BURST_AFTER
+        now = self.clock.now()
+        if now < prewarm_start:
+            return None
+        if now > burst_end:
+            self._boundary_burst_done = True
+            self.timeline.mark(
+                "boundary_burst_skipped", reason="window_already_passed",
+                late_s=round(float(now) - burst_start, 3),
+            )
+            self._close_burst_sessions()
+            return None
+        if time.monotonic() < max(self._risk_cooldown_until, self._challenge_cooldown_until):
+            self._boundary_burst_done = True
+            self._log(logging.WARNING, "处于限流冷却期，跳过本次开售边界多连接探测")
+            self.timeline.mark("boundary_burst_skipped", reason="risk_cooldown")
+            return None
+        if not self._query_url:
+            try:
+                self._query_url = discover_query_path(sess)
+            except Exception as exc:
+                self._log(logging.WARNING, "边界探测前发现查询接口失败：%s", redact_text(exc))
+                return None
+        primary_route = route_options[0]
+        sessions = self._prepare_burst_sessions(sess)
+        if not sessions:
+            self._boundary_burst_done = True
+            return None
+        # 等到边界窗口起点（含预热门槛提前唤醒的情况）
+        while True:
+            if self.stop_event.is_set():
+                self._boundary_burst_done = True
+                self._close_burst_sessions()
+                return None
+            remaining = burst_start - self.clock.now()
+            if remaining <= 0:
+                break
+            time.sleep(min(max(remaining, 0.001), 0.02))
+        clock_now = float(self.clock.now())
+        late = max(0.0, clock_now - burst_start)
+        window_seconds = TURBO_BURST_BEFORE + TURBO_BURST_AFTER
+        if late >= window_seconds:
+            self._boundary_burst_done = True
+            self._log(
+                logging.WARNING,
+                "边界探测启动过晚（晚 %.2f 秒，窗口 %.2f 秒已结束），跳过本次边界 burst，仅保留常规轮询",
+                late, window_seconds,
+            )
+            self.timeline.mark(
+                "boundary_burst_skipped", reason="prewarm_delayed",
+                late_s=round(late, 3), window_s=window_seconds,
+            )
+            self._close_burst_sessions()
+            return None
+        # 以原定 burst_start 为时间原点；迟到时 worker 只发尚未过期的时隙。
+        if late <= 0.004:
+            late = 0.0
+            start_mono = time.monotonic()
+            skip_before_mono = 0.0
+        else:
+            start_mono = time.monotonic() - late
+            skip_before_mono = time.monotonic()
+        self._log(
+            logging.INFO,
+            "开始开售边界探测：%d 连接 / %.0f ms 错峰 / 窗口 [%+.2fs, %+.2fs]，迟到 %.0f ms，校时模式=%s，理论误差 ±%.3fs",
+            len(sessions), TURBO_BURST_STAGGER * 1000.0,
+            -TURBO_BURST_BEFORE, TURBO_BURST_AFTER,
+            late * 1000.0,
+            "毫秒级" if getattr(self.clock, "precise", False) else "粗校时",
+            float(getattr(self.clock, "uncertainty", 0.0) or 0.0),
+        )
+        self.timeline.mark(
+            "boundary_burst_start", connections=len(sessions),
+            stagger_ms=TURBO_BURST_STAGGER * 1000.0,
+            precise=bool(getattr(self.clock, "precise", False)),
+            uncertainty=float(getattr(self.clock, "uncertainty", 0.0) or 0.0),
+            late_ms=round(late * 1000.0, 1),
+        )
+        state, threads, stop_probe = self._run_boundary_burst_probes(
+            sessions, primary_route, passenger_count, start_mono,
+            skip_before_mono=skip_before_mono,
+        )
+        if state["hit"] is not None:
+            info = state["hit"]
+            stop_probe.set()
+            self._boundary_burst_done = True
+            order_sess = info["session"]
+            self._log(
+                logging.INFO,
+                "边界探测命中：%s %s（连接 %d，探测序号 %d，已发 %d 个探测）",
+                info["hit"].get("train_code", ""), info["seat"],
+                info["slot"] + 1, info["probe_index"], state["started"],
+            )
+            self.timeline.mark(
+                "boundary_burst_hit", slot=info["slot"] + 1,
+                probe_index=info["probe_index"], probes_started=state["started"],
+                errors=len(state["errors"]),
+            )
+            if self.mode == MODE_OBSERVE:
+                hit_obj = info["hit"]
+                hit_route = info["route"]
+                count = int(hit_obj.get("seats", {}).get(info["seat"], 0) or 0)
+                count_text = "有" if count >= 999 else count
+                offset_ms = self._telemetry_sale_offset_ms()
+                order_st = self._telemetry_state["order"]
+                if not order_st.get("would_hit"):
+                    order_st.update({
+                        "hit_train": hit_obj.get("train_code"),
+                        "hit_seat": info["seat"],
+                        "hit_from": str(hit_route.from_code or "").upper(),
+                        "hit_to": str(hit_route.to_code or "").upper(),
+                        "hit_at_sale_offset_ms": offset_ms,
+                        "would_hit": True,
+                    })
+                if self._telemetry_state["first_bookable_sale_offset_ms"] is None:
+                    self._telemetry_state["first_bookable_sale_offset_ms"] = offset_ms
+                self._log(
+                    logging.INFO,
+                    "【只读观测·不下单】边界探测命中 %s %s %s 余票 %s；仅记录 would_hit，不创建订单",
+                    hit_obj.get("train_code", ""), info["seat"], hit_route.label, count_text,
+                )
+                self._emit_status(
+                    "只读观测命中",
+                    "%s %s %s，余票 %s（未下单）" % (
+                        hit_obj.get("train_code", ""), info["seat"], hit_route.label, count_text,
+                    ),
+                )
+                self.timeline.mark(
+                    "would_hit", train_code=hit_obj.get("train_code"),
+                    seat=info["seat"], route=hit_route.label, count=count_text,
+                    source="boundary_burst", probe_index=info["probe_index"],
+                )
+                for thread in threads:
+                    thread.join(timeout=0.2)
+                self._close_burst_sessions()
+                return None
+            for extra in list(self._burst_sessions):
+                if extra is not order_sess:
+                    self._close_probe_session(extra)
+            self._burst_sessions = []
+            outcome = None
+            try:
+                status = self.gate.status if self.gate.enabled else "disabled"
+                if status in ("won", "unknown"):
+                    return {"outcome": RunOutcome(
+                        OUTCOME_STOPPED, message="其他账号已成功或进入待核对状态",
+                    )}
+                if status == "committing" or self.gate.pending_recovery_count() > 0:
+                    self._log(logging.INFO, "另一账号正在确认或核对订单，本账号暂不提交")
+                    return None
+                verdict, conflict_detail = self._claim_passenger_conflict(info["hit"])
+                if verdict == "blocked":
+                    self._emit_status("已停止", conflict_detail)
+                    self._log(logging.INFO, "%s", conflict_detail)
+                    return {"outcome": RunOutcome(
+                        OUTCOME_STOPPED, message=conflict_detail,
+                        **self._journey_fields(info["hit"]),
+                    )}
+                if verdict == "busy":
+                    self._log(logging.INFO, "%s", conflict_detail)
+                    return None
+                try:
+                    outcome = self._execute_order(
+                        order_sess, info["hit"], info["seat"], route=info["route"],
+                    )
+                finally:
+                    self._settle_passenger_conflict(outcome)
+                self._telemetry_order_outcome(outcome)
+            finally:
+                self._close_probe_session(order_sess)
+            if outcome is None or outcome.kind == OUTCOME_RETRYABLE:
+                return None
+            if outcome.kind in (OUTCOME_ORDERED, OUTCOME_VALIDATED):
+                if self.gate.enabled:
+                    self.stop_event.set()
+                return {"outcome": outcome}
+            if outcome.kind in (OUTCOME_STOPPED, OUTCOME_AUTH):
+                return {"outcome": outcome}
+            if self.gate.enabled:
+                self.stop_event.set()
+            return {"outcome": outcome}
+        # 未命中：等待在途探测收尾（最多 0.5 秒），关闭全部探测连接
+        for thread in threads:
+            thread.join(timeout=0.5)
+        self._close_burst_sessions()
+        self._boundary_burst_done = True
+        if state["critical"] is not None:
+            self.timeline.mark(
+                "boundary_burst_error", probes_started=state["started"],
+                errors=len(state["errors"]),
+                error=state["critical"].__class__.__name__,
+            )
+            raise state["critical"]
+        self._log(
+            logging.INFO,
+            "开售边界探测结束：未命中（发出 %d 个探测，错误 %d 个）",
+            state["started"], len(state["errors"]),
+        )
+        self.timeline.mark(
+            "boundary_burst_done", probes=state["started"],
+            errors=len(state["errors"]), hit=False,
+        )
+        return None
 
     # ---------------- 开售模式 ----------------
 
@@ -1090,6 +1603,7 @@ class AccountRunner:
         self.timeline.mark(
             "sale_schedule", sale_at=sale_text, lead_seconds=lead,
             window_seconds=window, warmup_seconds=warmup_lead,
+            turbo=bool(self.policy.turbo_sale),
         )
         if now < warmup_at:
             self._log(
@@ -1140,6 +1654,10 @@ class AccountRunner:
                 )
         else:
             self.timeline.mark("clock_sync_skipped", already_synced=True)
+
+        # 极速开售：在粗校时之后用 4 条独立连接做 HTTP Date 秒翻转边界精修。
+        if self._turbo_sale_active():
+            self._refine_server_clock(sess, sale_epoch)
 
         # 只有仍在有效冲刺窗口内才值得预热；已过窗口则直接进入常规监控。
         if not self._warmup_done and self.clock.now() < sale_epoch + window:
@@ -1330,7 +1848,7 @@ class AccountRunner:
     def _poll_period(self) -> float:
         """本轮结束后，下一轮发送时刻相对本轮发送时刻的目标周期。"""
         base = self._normal_delay()
-        if self.mode != MODE_SALE or self._sale_epoch is None:
+        if self.mode not in (MODE_SALE, MODE_OBSERVE) or self._sale_epoch is None:
             return base
         now = self.clock.now()
         sale_epoch = self._sale_epoch
@@ -1340,16 +1858,43 @@ class AccountRunner:
         if now < end_epoch:
             if not self._sale_start_logged:
                 self._sale_start_logged = True
-                self._log(
-                    logging.INFO,
-                    "开售时间到！进入 %.0f 秒冲刺窗口，按 %.1f 秒间隔查票；遇限流仍会自动退避",
-                    self.policy.sale_window_seconds, self.policy.sale_interval,
-                )
+                if self._turbo_sale_active():
+                    self._log(
+                        logging.INFO,
+                        "开售时间到！进入 %.0f 秒极速开售窗口（无限制模式）：目标查票间隔 %.2f 秒，"
+                        "交易间隔 %.2f 秒；仅开售窗口内生效，遇限流/异常会退避并慢速冷却 %.0f 秒",
+                        self.policy.sale_window_seconds, self.policy.sale_interval,
+                        self.policy.turbo_transaction_gap, TURBO_RISK_HOLD_SECONDS,
+                    )
+                else:
+                    self._log(
+                        logging.INFO,
+                        "开售时间到！进入 %.0f 秒冲刺窗口，按 %.1f 秒间隔查票；遇限流仍会自动退避",
+                        self.policy.sale_window_seconds, self.policy.sale_interval,
+                    )
                 self.timeline.mark(
                     "sprint_enter", sale_interval=self.policy.sale_interval,
                     sale_window=self.policy.sale_window_seconds,
+                    turbo=self._turbo_sale_active(),
                 )
-            return max(3.0, self.policy.sale_interval * random.uniform(0.95, 1.05))
+                # 让开售冲刺第一轮（index=1）强制包含备用站点组合。
+                self._turbo_round_index = 0
+            if self._turbo_sale_active():
+                period = max(
+                    TURBO_SALE_MIN_INTERVAL,
+                    float(self.policy.sale_interval) * random.uniform(0.95, 1.05),
+                )
+                if time.monotonic() < self._challenge_cooldown_until:
+                    # 收到 HTML 验证/风控页后，退回常规 poll_interval 节奏，
+                    # 而非继续 1 秒级低速探测，给挑战页留出恢复时间。
+                    return max(base, TURBO_RISK_MIN_PERIOD)
+                if time.monotonic() < self._risk_cooldown_until:
+                    return max(period, TURBO_RISK_MIN_PERIOD)
+                return period
+            return max(
+                STANDARD_SALE_MIN_INTERVAL,
+                self.policy.sale_interval * random.uniform(0.95, 1.05),
+            )
         if not self._sale_end_logged:
             self._sale_end_logged = True
             self._log(
@@ -1368,11 +1913,25 @@ class AccountRunner:
         elapsed = max(0.0, float(time.monotonic()) - anchor_mono)
         wait_seconds = max(0.0, float(period) - elapsed)
         aligned_boundary = False
-        if self.mode == MODE_SALE and self._sale_epoch is not None:
+        if self.mode in (MODE_SALE, MODE_OBSERVE) and self._sale_epoch is not None:
             now_wall = self.clock.now()
             if now_wall < self._sale_epoch:
                 until_sale = max(0.0, self._sale_epoch - now_wall)
-                if wait_seconds >= until_sale:
+                if self._turbo_sale_active() and not self._boundary_burst_done:
+                    prewarm_at = (
+                        self._sale_epoch - TURBO_BURST_BEFORE - TURBO_BURST_PREWARM_LEAD
+                    )
+                    until_prewarm = prewarm_at - now_wall
+                    if until_prewarm > 0:
+                        # 若普通周期会越过边界探测准备时刻，先拉到准备时刻，
+                        # 由 _maybe_run_boundary_burst 预热 4 连接并等待边界窗口。
+                        if wait_seconds > until_prewarm:
+                            wait_seconds = until_prewarm
+                            aligned_boundary = True
+                    elif wait_seconds >= until_sale:
+                        wait_seconds = until_sale
+                        aligned_boundary = True
+                elif wait_seconds >= until_sale:
                     wait_seconds = until_sale
                     aligned_boundary = True
         return wait_seconds, elapsed, aligned_boundary
@@ -1380,7 +1939,7 @@ class AccountRunner:
     def _poll_delay(self) -> float:
         """兼容旧调用：返回以“当前时刻”为起点的目标等待；主循环使用 _poll_period。"""
         base = self._poll_period()
-        if self.mode != MODE_SALE or self._sale_epoch is None:
+        if self.mode not in (MODE_SALE, MODE_OBSERVE) or self._sale_epoch is None:
             return base
         now = self.clock.now()
         if now < self._sale_epoch and now + base > self._sale_epoch:
@@ -1391,6 +1950,62 @@ class AccountRunner:
     def _backoff_delay(self, failures: int) -> float:
         base = self.policy.poll_interval * (2 ** min(max(0, failures - 1), 6))
         return min(self.policy.max_backoff, max(self.policy.poll_interval, base))
+
+    # ---------------- 同行人防重护栏 ----------------
+
+    def _journey_fields(self, hit=None) -> dict:
+        """订单结果里携带的实际行程时段（不参与状态机判定，仅供上层联动停止）。"""
+        hit = hit or {}
+        return {
+            "train_code": str(hit.get("train_code") or ""),
+            "travel_date": str(self.target.train_date or ""),
+            "depart_time": str(hit.get("start_time") or ""),
+            "arrive_time": str(hit.get("arrive_time") or ""),
+            "duration": str(hit.get("duration") or ""),
+        }
+
+    def _claim_passenger_conflict(self, hit):
+        guard = getattr(self, "conflict_guard", None)
+        if guard is None or self.mode not in (MODE_BUY, MODE_SALE):
+            return ("ok", "")
+        return guard.claim(self.account, self.target.passengers, self.target.train_date, hit)
+
+    def _settle_passenger_conflict(self, outcome) -> None:
+        guard = getattr(self, "conflict_guard", None)
+        if guard is None or self.mode not in (MODE_BUY, MODE_SALE):
+            return
+        if outcome is None:
+            guard.release(self.account)
+            return
+        if outcome.kind == OUTCOME_ORDERED:
+            if not guard.mark_ordered(self.account):
+                guard.remember_existing(
+                    self.account, self.target.passengers, self.target.train_date,
+                    state="ordered", train_code=str(getattr(outcome, "train_code", "") or ""),
+                )
+        elif outcome.kind == OUTCOME_UNCERTAIN:
+            if not guard.mark_unknown(self.account):
+                guard.remember_existing(
+                    self.account, self.target.passengers, self.target.train_date,
+                    state="unknown", train_code=str(getattr(outcome, "train_code", "") or ""),
+                )
+        else:
+            guard.release(self.account)
+
+    def _remember_recovered_conflict(self, outcome) -> None:
+        guard = getattr(self, "conflict_guard", None)
+        if guard is None or self.mode not in (MODE_BUY, MODE_SALE) or outcome is None:
+            return
+        if outcome.kind == OUTCOME_ORDERED:
+            guard.remember_existing(
+                self.account, self.target.passengers, self.target.train_date,
+                state="ordered", train_code=str(getattr(outcome, "train_code", "") or ""),
+            )
+        elif outcome.kind == OUTCOME_UNCERTAIN:
+            guard.remember_existing(
+                self.account, self.target.passengers, self.target.train_date,
+                state="unknown", train_code=str(getattr(outcome, "train_code", "") or ""),
+            )
 
     # ---------------- 下单状态机 ----------------
 
@@ -1413,7 +2028,8 @@ class AccountRunner:
         baseline: Optional[set[str]] = None
         self.timeline.mark(
             "order_start", run_id=run_id, train_code=str(hit.get("train_code") or ""),
-            seat=seat,
+            seat=seat, from_code=str(effective_route.from_code or "").upper(),
+            to_code=str(effective_route.to_code or "").upper(),
         )
         self._emit_status("准备订单", "准备订单基线")
         if route_changed:
@@ -1606,7 +2222,13 @@ class AccountRunner:
             self._emit_status("排队中", "等待系统分配席位")
             wait_started = time.monotonic()
             try:
-                oid = wait_order(sess, extra["token"], timeout=self.policy.order_wait_timeout)
+                wait_interval = (
+                    TURBO_WAIT_POLL_INTERVAL if self._turbo_sale_active() else 0.5
+                )
+                oid = wait_order(
+                    sess, extra["token"], timeout=self.policy.order_wait_timeout,
+                    min_poll_interval=wait_interval,
+                )
             except QueueEndedWithoutOrder as exc:
                 self._finish_retryable(run_id, "排队结束且未生成订单: %s" % redact_text(exc))
                 self.gate.release(self.account)
@@ -1743,9 +2365,10 @@ class AccountRunner:
         )
         orders_text = ", ".join(order_ids)
         self.notifier.send(
-            "12306 %s" % prefix,
+            "12306 %s｜请30分钟内支付" % prefix,
             "账号：%s\n行程：%s\n乘车人：%d 位\n订单号：%s\n\n"
-            "请在 30 分钟内到 12306 App/网页完成支付。\n不付款请尽快取消订单。"
+            "请立即打开 12306 App → 我的订单 → 待支付 完成付款（30 分钟内有效）。\n"
+            "不付款请尽快取消订单；付款后请忽略后续付款提醒。"
             % (self.account, route, len(self.target.passengers), orders_text),
         )
         send_after = getattr(self.notifier, "send_after", None)
@@ -1790,6 +2413,7 @@ class Competition:
         on_result: Optional[Callable[[RunnerJob, RunOutcome], None]] = None,
         on_status: Optional[Callable[[RunnerJob, str, str], None]] = None,
         session_factory: Optional[Callable[[str], RailSession]] = None,
+        telemetry=None,
     ):
         self.jobs = list(jobs)
         self.policy = policy
@@ -1799,6 +2423,7 @@ class Competition:
         self.on_result = on_result
         self.on_status = on_status
         self.session_factory = session_factory
+        self.telemetry = telemetry
         # 跨行程组的同行人防重闸门；由 TaskCoordinator 注入并共享，单独使用 Competition 时为 None。
         self.conflict_guard = None
         self.stop_event = threading.Event()
@@ -1842,6 +2467,7 @@ class Competition:
                 self.critical, stop_control,
                 session_factory=self.session_factory,
                 on_status=self._handle_status,
+                telemetry=self.telemetry,
                 conflict_guard=self.conflict_guard,
             )
             outcome = runner.run()
@@ -1882,7 +2508,7 @@ class Competition:
 
     def _notify_outcome(self, job: RunnerJob, outcome: RunOutcome) -> None:
         if len(getattr(self, "jobs", ()) or ()) > 1:
-            return  # 多账号统一由 _notify_summary 发一条汇总
+            return  # 多账号统一由 _notify_summary 发一条汇总，避免逐账号重复通知
         send = getattr(self.notifier, "send", None)
         if not callable(send):
             return
@@ -2030,7 +2656,7 @@ class TaskCoordinator:
         if len(self.jobs) <= 1:
             return
         if pairs and all(outcome.kind == OUTCOME_ORDERED for _, outcome in pairs):
-            return
+            return  # 每笔成功订单已单独通知，不再追加重复汇总
         send = getattr(self.notifier, "send", None)
         if not callable(send):
             return

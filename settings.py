@@ -12,7 +12,9 @@ import yaml
 
 from domain import (
     AccountConfig, NotifyConfig, RuntimePolicy, SEAT_CODE, TripTarget,
-    SUCCESS_STOP_POLICIES, TRAIN_SORT_CODES, TRAIN_TYPE_CODES, VALID_TICKET_CODES,
+    STANDARD_SALE_MIN_INTERVAL, SUCCESS_STOP_POLICIES, TRAIN_SORT_CODES,
+    TRAIN_TYPE_CODES, TURBO_SALE_DEFAULT_INTERVAL, TURBO_SALE_DEFAULT_TRANSACTION_GAP,
+    TURBO_SALE_MIN_INTERVAL, TURBO_SALE_MIN_TRANSACTION_GAP, VALID_TICKET_CODES,
 )
 from errors import ConfigError
 from station_rules import StationAliasRules, parse_station_aliases, station_choices
@@ -106,7 +108,7 @@ def parse_runtime(raw) -> tuple[RuntimePolicy, NotifyConfig]:
         "poll_interval", "jitter", "notify", "transaction_gap",
         "order_deadline", "order_wait_timeout", "max_backoff",
         "sale_interval", "sale_lead_seconds", "sale_window_seconds",
-        "success_policy", "max_orders",
+        "success_policy", "max_orders", "turbo_sale", "turbo_transaction_gap",
     }
     _check_unknown(raw, allowed, "runtime")
     interval = _number(raw.get("poll_interval", 4.0), "runtime.poll_interval", minimum=3.0, maximum=3600.0)
@@ -115,7 +117,21 @@ def parse_runtime(raw) -> tuple[RuntimePolicy, NotifyConfig]:
     deadline = _number(raw.get("order_deadline", 45.0), "runtime.order_deadline", minimum=10.0, maximum=60.0)
     wait = _number(raw.get("order_wait_timeout", 120.0), "runtime.order_wait_timeout", minimum=10.0, maximum=600.0)
     max_backoff = _number(raw.get("max_backoff", 120.0), "runtime.max_backoff", minimum=interval, maximum=3600.0)
-    sale_interval = _number(raw.get("sale_interval", 3.0), "runtime.sale_interval", minimum=3.0, maximum=30.0)
+    # 本版本 CLI 默认启用开售专属的“极速开售（无限制）”；显式写 turbo_sale: false 可回到标准节奏。
+    turbo_sale = raw.get("turbo_sale", True)
+    if not isinstance(turbo_sale, bool):
+        raise ConfigError("runtime.turbo_sale 应为 true 或 false")
+    sale_min = TURBO_SALE_MIN_INTERVAL if turbo_sale else STANDARD_SALE_MIN_INTERVAL
+    sale_default = TURBO_SALE_DEFAULT_INTERVAL if turbo_sale else STANDARD_SALE_MIN_INTERVAL
+    sale_interval = _number(
+        raw.get("sale_interval", sale_default), "runtime.sale_interval",
+        minimum=sale_min, maximum=30.0,
+    )
+    turbo_transaction_gap = _number(
+        raw.get("turbo_transaction_gap", TURBO_SALE_DEFAULT_TRANSACTION_GAP),
+        "runtime.turbo_transaction_gap",
+        minimum=TURBO_SALE_MIN_TRANSACTION_GAP, maximum=0.3,
+    )
     sale_lead = _number(raw.get("sale_lead_seconds", 20.0), "runtime.sale_lead_seconds", minimum=0.0, maximum=600.0)
     sale_window = _number(raw.get("sale_window_seconds", 180.0), "runtime.sale_window_seconds", minimum=10.0, maximum=1800.0)
     success_policy = _text(raw.get("success_policy", "group"), "runtime.success_policy")
@@ -130,7 +146,8 @@ def parse_runtime(raw) -> tuple[RuntimePolicy, NotifyConfig]:
         order_deadline=deadline, order_wait_timeout=wait, max_backoff=max_backoff,
         sale_interval=sale_interval, sale_lead_seconds=sale_lead,
         sale_window_seconds=sale_window, success_policy=success_policy,
-        max_orders=max_orders,
+        max_orders=max_orders, turbo_sale=turbo_sale,
+        turbo_transaction_gap=turbo_transaction_gap,
     )
     return policy, notify
 

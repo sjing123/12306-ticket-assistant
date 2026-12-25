@@ -328,9 +328,13 @@ def last_queue_message(sess: RailSession) -> str:
     return str(msg or "")
 
 
-def wait_order(sess: RailSession, token: str = "", timeout: float = 120.0) -> str:
+def wait_order(
+    sess: RailSession, token: str = "", timeout: float = 120.0,
+    *, min_poll_interval: float = 0.5,
+) -> str:
     """轮询订单号；网络抖动继续等，超时抛出 OrderUncertain。"""
     deadline = time.monotonic() + max(1.0, float(timeout))
+    floor = max(0.05, float(min_poll_interval))
     last_problem = ""
     while time.monotonic() < deadline:
         params = {
@@ -365,9 +369,13 @@ def wait_order(sess: RailSession, token: str = "", timeout: float = 120.0) -> st
                 "排队结束但未生成订单%s" % ("：" + message if message else ""), step="wait"
             )
         if wait_time == -100:
-            time.sleep(1.0)
+            time.sleep(max(1.0, floor))
             continue
-        time.sleep(max(0.5, min(float(wait_time or 1), 5.0)))
+        # waitTime=0 时按最小轮询间隔快速复查；正整数仍尊重服务端建议的等待秒数。
+        suggested = float(wait_time) if wait_time else 0.0
+        if suggested <= 0:
+            suggested = floor
+        time.sleep(max(floor, min(suggested, 5.0)))
     raise OrderUncertain(
         "等待分配席位超时%s" % ("（最后一次错误：%s）" % last_problem if last_problem else "")
     )

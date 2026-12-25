@@ -53,6 +53,17 @@ class PresaleDateGuardTest(unittest.TestCase):
         self.assertEqual(app_module._sale_expired_notice(future, now), "")
         self.assertEqual(app_module._sale_expired_notice(expired, expired.timestamp()), "")
 
+    def test_short_lead_notice_thresholds_and_mode_banner_text(self):
+        sale = parse_china_datetime("2026-12-18", "12:15:00")
+        ts = sale.timestamp()
+        self.assertEqual(app_module._sale_short_lead_notice(sale, ts - 90), "")
+        notice = app_module._sale_short_lead_notice(sale, ts - 30)
+        self.assertIn("仅剩约 30 秒", notice)
+        self.assertIn("2–3 分钟", notice)
+        self.assertEqual(app_module._sale_short_lead_notice(sale, ts + 1), "")
+        self.assertIn("真实开售抢票", app_module.sale_mode_banner_text(False))
+        self.assertIn("只读观测", app_module.sale_mode_banner_text(True))
+
     def _fake_dialog(self, sale_dt):
         fake = SimpleNamespace()
         fake._parse_timing = lambda: (sale_dt, "2026-12-17", "12:15", 20, 180, 3, 15)
@@ -87,6 +98,25 @@ class PresaleDateGuardTest(unittest.TestCase):
             app_module.SaleModeDialog._start(fake)
         ask.assert_not_called()
         fake.app.start.assert_called_once_with(MODE_SALE)
+
+    def test_start_with_short_lead_asks_for_confirmation(self):
+        sale_dt = parse_china_datetime("2099-12-17", "12:15:00")
+        sale_ts = sale_dt.timestamp()
+        with patch.object(app_module.time, "time", return_value=sale_ts - 30):
+            fake = self._fake_dialog(sale_dt)
+            with patch.object(app_module.messagebox, "askyesno", return_value=False) as ask:
+                app_module.SaleModeDialog._start(fake)
+            ask.assert_called_once()
+            self.assertIn("开售时间很近", ask.call_args.args[0])
+            self.assertIn("仅剩约 30 秒", ask.call_args.args[1])
+            fake.app.start.assert_not_called()
+            fake.destroy.assert_not_called()
+            fake = self._fake_dialog(sale_dt)
+            with patch.object(app_module.messagebox, "askyesno", return_value=True) as ask:
+                app_module.SaleModeDialog._start(fake)
+            ask.assert_called_once()
+            fake.destroy.assert_called_once()
+            fake.app.start.assert_called_once_with(MODE_SALE)
 
 
 class NoHitDiagnosticsTest(unittest.TestCase):

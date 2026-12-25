@@ -62,24 +62,26 @@ def _job(account, trains=("G1",), seats=("一等座",), passengers=("张三",),
 
 @unittest.skipUnless(sys.platform.startswith("win"), "Windows named mutex")
 class SingleInstanceLockTest(unittest.TestCase):
-    def test_default_instance_identity_is_public_specific(self):
-        from single_instance import DEFAULT_MUTEX_NAME, WINDOW_TITLE
-        # 个人版使用 legacy 名称 Local\12306TicketAssistant.Desktop.SingleInstance；
-        # 公开版必须使用独立互斥体名和带“公开版”的窗口标题，两者才能同时运行。
-        self.assertEqual(
-            DEFAULT_MUTEX_NAME, "Local\\12306TicketAssistant.Public.Desktop.SingleInstance",
-        )
-        self.assertNotEqual(
-            DEFAULT_MUTEX_NAME, "Local\\12306TicketAssistant.Desktop.SingleInstance",
-        )
-        self.assertIn("公开版", WINDOW_TITLE)
-
     def test_window_title_includes_version(self):
         from pathlib import Path
         import app as app_module
         from single_instance import WINDOW_TITLE
         version = (Path(__file__).resolve().parent.parent / "VERSION").read_text(encoding="utf-8").strip()
         self.assertEqual(app_module.APP_TITLE, "%s v%s" % (WINDOW_TITLE, version))
+
+    def test_instance_identity_matches_profile(self):
+        from profile_config import IS_PUBLIC
+        from single_instance import DEFAULT_MUTEX_NAME, WINDOW_TITLE
+        if IS_PUBLIC:
+            self.assertEqual(
+                DEFAULT_MUTEX_NAME, "Local\\12306TicketAssistant.Public.Desktop.SingleInstance",
+            )
+            self.assertEqual(WINDOW_TITLE, "12306 选票助手（公开版）")
+        else:
+            self.assertEqual(
+                DEFAULT_MUTEX_NAME, "Local\\12306TicketAssistant.Desktop.SingleInstance",
+            )
+            self.assertEqual(WINDOW_TITLE, "12306 选票助手")
 
     def test_second_lock_same_name_is_denied_until_release(self):
         name = "Local\\Ticket12306Test-" + uuid.uuid4().hex

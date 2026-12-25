@@ -6,6 +6,7 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 
 from scenario_store import PRESET_NAMES, scenario_sale_datetime
+from ui_dialogs import TimePicker
 from ui_kit import (
     BG, Card, DialogHeader, MUTED, PRIMARY_DARK, ROW_BG, SURFACE, TEXT, TEXT_SECONDARY,
 )
@@ -66,7 +67,6 @@ class ScenarioDialog(tk.Toplevel):
                  font=("Microsoft YaHei UI", 9, "bold")).pack(anchor="w")
         self.sale_time_var = tk.StringVar(value=str(self.app.sale_cfg.get("sale_time", "08:00") or "08:00"))
         # 点击下拉选择小时/分钟，避免手输格式错误；仍写入 HH:MM 字符串变量。
-        from app import TimePicker  # 公共版 TimePicker 定义在 app.py，延迟导入避免循环
         self.sale_time_picker = TimePicker(left_sale, self.sale_time_var)
         self.sale_time_picker.pack(anchor="w", pady=(4, 0))
         right_sale = tk.Frame(sale_row, bg=SURFACE)
