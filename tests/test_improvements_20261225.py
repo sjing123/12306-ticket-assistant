@@ -49,7 +49,8 @@ class RunHistoryTest(unittest.TestCase):
             }
             outcome = RunOutcome(OUTCOME_ORDERED, message="订单号 SECRET123 已生成")
             self.assertTrue(run_history.record_outcome(outcome, summary, path=path))
-            raw = open(path, "r", encoding="utf-8").read()
+            with open(path, "r", encoding="utf-8") as fh:
+                raw = fh.read()
             self.assertNotIn("SECRET123", raw)
             self.assertNotIn("secret-account", raw)
             self.assertNotIn("张三", raw)

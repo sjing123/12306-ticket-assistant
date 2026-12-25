@@ -5,6 +5,7 @@ import unittest
 from types import SimpleNamespace
 import os
 import tempfile
+from unittest.mock import patch
 
 # 测试隔离：单独运行本模块时 App() 也不能写真实用户的 cache/logs。
 os.environ["TICKET12306_LOG_DIR"] = tempfile.mkdtemp(prefix="ticket12306_test_logs_")
@@ -23,7 +24,10 @@ class PreviewMultiSelectTest(unittest.TestCase):
         import app as m
         from domain import TripTarget
 
-        app = m.App()
+        # 隔离本机 cache/accounts：避免真实已保存账号触发后台登录检查线程，
+        # 导致 Tk 根窗口销毁时出现 Tcl_AsyncDelete（测试本身只验证预览弹窗）。
+        with patch.object(m, "list_accounts", return_value=[]):
+            app = m.App()
         try:
             app.update_idletasks()
             app._save_preferences = lambda: None
