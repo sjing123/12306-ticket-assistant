@@ -1,5 +1,12 @@
 # 更新日志
 
+## v1.6.3 - 2026-12-25
+
+- 修复「窗口最小化后点关闭退不出、再从快捷方式打开打不开，只能通过托盘显示/退出」：
+  - 最小化/隐藏状态下点关闭：先还原并置前主窗口，再显示「保留到托盘 / 退出程序 / 取消」确认框；关闭确认框不再作为最小化父窗口的 transient，父窗口不可见时按屏幕居中并短暂置顶，确保可见可点。
+  - 再次启动唤起旧实例：单实例模块新增进程间命名事件唤醒，新实例除了还原/前置窗口外，还会通知已有进程在 Tk 线程内执行 deiconify/lift/focus；对最小化用 `SW_RESTORE`、对隐藏到托盘的窗口用 `SW_SHOW` 后再还原。
+- 测试：新增最小化关闭还原顺序测试与命名事件 roundtrip 测试；双版本全量与工具测试见交付记录。
+
 ## v1.6.2 - 2026-12-25
 
 - 修复「检查新版本」偶尔显示 1.3、偶尔显示 1.6：此前 raw `main/VERSION` 失败会回退 GitHub Releases API，而历史 Release 停在 v1.3.3。现在版本号**只以公开仓库主分支 `main/VERSION` 为准**：raw.githubusercontent → jsDelivr CDN → GitHub API contents?ref=main（base64）三通道回退；不再读取 releases/latest 或 tags。

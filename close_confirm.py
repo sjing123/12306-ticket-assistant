@@ -20,7 +20,13 @@ class CloseConfirmDialog(tk.Toplevel):
         self.result = ACTION_CANCEL
         self.title("关闭窗口")
         self.configure(bg=BG)
-        self.transient(app)
+        self._parent_centered = False
+        try:
+            if str(app.state()) in ("normal", "zoomed") and app.winfo_viewable():
+                self.transient(app)
+                self._parent_centered = True
+        except Exception:
+            pass
         self.resizable(False, False)
         DialogHeader(self, "关闭窗口", "请选择要保留窗口在后台运行，还是直接退出程序").pack(fill="x")
         card = Card(self, padding=(20, 16))
@@ -65,12 +71,17 @@ class CloseConfirmDialog(tk.Toplevel):
         try:
             self.update_idletasks()
             width, height = 500, max(200, self.winfo_reqheight())
-            parent_x = app.winfo_rootx()
-            parent_y = app.winfo_rooty()
-            parent_w = app.winfo_width()
-            parent_h = app.winfo_height()
-            x = parent_x + max(0, (parent_w - width) // 2)
-            y = parent_y + max(0, (parent_h - height) // 3)
+            if self._parent_centered and str(app.state()) in ("normal", "zoomed") and app.winfo_viewable():
+                parent_x = app.winfo_rootx()
+                parent_y = app.winfo_rooty()
+                parent_w = app.winfo_width()
+                parent_h = app.winfo_height()
+                x = parent_x + max(0, (parent_w - width) // 2)
+                y = parent_y + max(0, (parent_h - height) // 3)
+            else:
+                # 父窗口最小化/隐藏时不能用它的坐标，改为屏幕居中，确保对话框可见。
+                x = max(0, (app.winfo_screenwidth() - width) // 2)
+                y = max(0, (app.winfo_screenheight() - height) // 3)
             self.geometry("%dx%d+%d+%d" % (width, height, x, y))
         except Exception:
             pass
@@ -93,6 +104,16 @@ def ask_close_action(app, *, tray_available: bool = True) -> str:
     try:
         dialog = CloseConfirmDialog(app, tray_available=tray_available)
         try:
+            dialog.deiconify()
+            dialog.attributes("-topmost", True)
+            dialog.after(600, lambda: _safe_clear_topmost(dialog))
+        except Exception:
+            pass
+        try:
+            dialog.wait_visibility()
+        except Exception:
+            pass
+        try:
             dialog.grab_set()
         except Exception:
             pass
@@ -111,3 +132,10 @@ def ask_close_action(app, *, tray_available: bool = True) -> str:
             except Exception:
                 pass
         return ACTION_CANCEL
+
+
+def _safe_clear_topmost(dialog) -> None:
+    try:
+        dialog.attributes("-topmost", False)
+    except Exception:
+        pass

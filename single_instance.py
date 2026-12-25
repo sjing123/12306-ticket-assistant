@@ -8,6 +8,7 @@ Windows 使用命名互斥体（同一用户会话 Local\\ 命名空间）；非
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import os
 import sys
 import tempfile
@@ -116,6 +117,70 @@ class SingleInstanceLock:
         self.acquired = False
 
 
+_ACTIVATION_EVENTS: dict = {}
+
+
+def _activation_event_name(title: str) -> str:
+    digest = hashlib.sha1(str(title or WINDOW_TITLE).encode("utf-8")).hexdigest()[:16]
+    return "Local\\Ticket12306Activate_" + digest
+
+
+def _kernel32_activation():
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateEventW.argtypes = [
+        ctypes.c_void_p, ctypes.c_bool, ctypes.c_bool, ctypes.c_wchar_p,
+    ]
+    kernel32.CreateEventW.restype = ctypes.c_void_p
+    kernel32.OpenEventW.argtypes = [ctypes.c_uint, ctypes.c_bool, ctypes.c_wchar_p]
+    kernel32.OpenEventW.restype = ctypes.c_void_p
+    kernel32.SetEvent.argtypes = [ctypes.c_void_p]
+    kernel32.SetEvent.restype = ctypes.c_bool
+    kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+    kernel32.WaitForSingleObject.restype = ctypes.c_uint
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = ctypes.c_bool
+    return kernel32
+
+
+def consume_activation_request(title: str = WINDOW_TITLE) -> bool:
+    """在本进程检查是否有新启动实例请求唤起窗口（带自动复位的命名事件）。"""
+    if not sys.platform.startswith("win"):
+        return False
+    try:
+        name = _activation_event_name(title)
+        handle = _ACTIVATION_EVENTS.get(name)
+        kernel32 = _kernel32_activation()
+        if not handle:
+            handle = kernel32.CreateEventW(None, False, False, name)
+            if not handle:
+                return False
+            _ACTIVATION_EVENTS[name] = handle
+        return kernel32.WaitForSingleObject(handle, 0) == 0  # WAIT_OBJECT_0
+    except Exception:
+        return False
+
+
+def signal_activation(title: str = WINDOW_TITLE) -> bool:
+    """向已有实例发出「请显示窗口」信号；事件不存在（没有实例）返回 False。"""
+    if not sys.platform.startswith("win"):
+        return False
+    handle = None
+    try:
+        kernel32 = _kernel32_activation()
+        handle = kernel32.OpenEventW(0x0002, False, _activation_event_name(title))  # EVENT_MODIFY_STATE
+        if not handle:
+            return False
+        return bool(kernel32.SetEvent(handle))
+    except Exception:
+        return False
+    finally:
+        if handle:
+            try:
+                _kernel32_activation().CloseHandle(handle)
+            except Exception:
+                pass
+
+
 def activate_existing_window(title: str = WINDOW_TITLE) -> bool:
     """尝试找回并前置已有主窗口；失败返回 False（不抛异常）。"""
     if not sys.platform.startswith("win"):
@@ -148,13 +213,28 @@ def activate_existing_window(title: str = WINDOW_TITLE) -> bool:
         user32.EnumWindows(enum_proc(_visit), None)
         hwnd = matched[0] if matched else None
         if not hwnd:
-            return False
+            return signal_activation(title)
+        user32.IsIconic.argtypes = [ctypes.c_void_p]
+        user32.IsIconic.restype = ctypes.c_bool
         user32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
         user32.ShowWindow.restype = ctypes.c_bool
-        user32.ShowWindow(hwnd, SW_RESTORE)
+        # 最小化用 SW_RESTORE；隐藏到托盘则先 SW_SHOW，随后由进程内事件再 deiconify。
+        user32.ShowWindow(hwnd, SW_RESTORE if user32.IsIconic(hwnd) else 5)
+        try:
+            user32.BringWindowToTop.argtypes = [ctypes.c_void_p]
+            user32.BringWindowToTop.restype = ctypes.c_bool
+            user32.BringWindowToTop(hwnd)
+        except Exception:
+            pass
         user32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
         user32.SetForegroundWindow.restype = ctypes.c_bool
         user32.SetForegroundWindow(hwnd)
+        # 关键：通知已有进程在自己的 Tk 线程里 deiconify/lift，处理最小化、隐藏托盘、
+        # 或模态弹窗阻塞时仅靠跨进程 ShowWindow 无法恢复窗口的问题。
+        signal_activation(title)
         return True
     except Exception:
-        return False
+        try:
+            return signal_activation(title)
+        except Exception:
+            return False

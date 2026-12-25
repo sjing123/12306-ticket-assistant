@@ -83,6 +83,15 @@ class SingleInstanceLockTest(unittest.TestCase):
             )
             self.assertEqual(WINDOW_TITLE, "12306 选票助手")
 
+    def test_activation_event_roundtrip(self):
+        from single_instance import consume_activation_request, signal_activation
+        title = "TicketActivateTest-" + uuid.uuid4().hex
+        # 首次 consume 会创建本进程内的自动复位事件并立即返回 False。
+        self.assertFalse(consume_activation_request(title))
+        self.assertTrue(signal_activation(title))
+        self.assertTrue(consume_activation_request(title))
+        self.assertFalse(consume_activation_request(title))
+
     def test_second_lock_same_name_is_denied_until_release(self):
         name = "Local\\Ticket12306Test-" + uuid.uuid4().hex
         first = SingleInstanceLock(name)

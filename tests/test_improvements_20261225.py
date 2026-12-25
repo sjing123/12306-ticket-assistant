@@ -187,5 +187,43 @@ class TrayCallbacksTest(unittest.TestCase):
         self.assertIsNone(legacy._on_restart)
 
 
+class MinimizedCloseTest(unittest.TestCase):
+    def test_close_restores_minimized_window_before_confirmation(self):
+        import app as app_module
+        dummy = object.__new__(app_module.App)
+        state = {"value": "iconic"}
+        events = []
+        dummy.__dict__.update({
+            "_tray_exit_requested": False, "_force_exit": False, "_competition": None,
+            "_checking_login": False, "_previewing": False,
+        })
+
+        def deiconify():
+            events.append("deiconify")
+            state["value"] = "normal"
+
+        def state_method(value=None):
+            if value is not None:
+                state["value"] = value
+            return state["value"]
+
+        dummy.deiconify = deiconify
+        dummy.state = state_method
+        dummy.update_idletasks = lambda: events.append("update_idletasks")
+        dummy.lift = lambda: events.append("lift")
+        dummy._ensure_tray = lambda: object()
+        dummy._shutdown = lambda: events.append("shutdown")
+
+        def fake_ask(app_obj, *, tray_available=True):
+            events.append(("ask:" + str(app_obj.state())))
+            return "exit"
+
+        with patch.object(app_module, "ask_close_action", side_effect=fake_ask):
+            app_module.App._on_close(dummy)
+        self.assertEqual(events[0], "deiconify")
+        self.assertIn("ask:normal", events)
+        self.assertIn("shutdown", events)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -46,7 +46,7 @@ from scenario_store import (
 )
 from tray_support import SystemTray
 from passenger_guard import find_startup_conflicts, find_conflicting_jobs
-from single_instance import SingleInstanceLock, activate_existing_window
+from single_instance import SingleInstanceLock, activate_existing_window, consume_activation_request
 from app_helpers import (
     build_experiment_tag, recent_experiment_tags, _valid_clock,
     _format_age_text, _sale_expired_notice, _sale_short_lead_notice,
@@ -645,6 +645,12 @@ class App(UiBuildMixin, AccountMixin, PreviewMixin, tk.Tk):
     def _drain_events_once(self):
         if self._shutdown_done:
             return
+        try:
+            # 再次双击快捷方式时由新进程 signal，本进程在自己的 Tk 线程恢复窗口。
+            if consume_activation_request():
+                self._on_tray_action("show")
+        except Exception:
+            pass
         log_lines = []
         try:
             while True:
@@ -1379,6 +1385,9 @@ class App(UiBuildMixin, AccountMixin, PreviewMixin, tk.Tk):
         if action == "show":
             try:
                 self.deiconify()
+                if self.state() == "iconic":
+                    self.state("normal")
+                self.update_idletasks()
                 self.lift()
                 self.focus_force()
             except tk.TclError:
@@ -2232,6 +2241,18 @@ class App(UiBuildMixin, AccountMixin, PreviewMixin, tk.Tk):
         exiting = bool(self.__dict__.get("_tray_exit_requested", False)) or bool(
             self.__dict__.get("_force_exit", False)
         )
+        if not exiting:
+            # 最小化（任务栏）时点关闭：先把主窗口还原/置前，再弹关闭确认，
+            # 避免模态对话框挂在最小化父窗口下不可见、看起来像“点叉没反应”。
+            try:
+                if self.state() in ("iconic", "withdrawn"):
+                    self.deiconify()
+                    if self.state() == "iconic":
+                        self.state("normal")
+                    self.update_idletasks()
+                    self.lift()
+            except tk.TclError:
+                pass
         if not exiting:
             # 用户点窗口关闭时不要默认驻留：每次询问「保留到托盘 / 退出程序 / 取消」。
             tray = self._ensure_tray()
