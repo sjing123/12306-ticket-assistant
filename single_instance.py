@@ -115,7 +115,7 @@ def activate_existing_window(title: str = WINDOW_TITLE) -> bool:
         return False
     try:
         user32 = ctypes.WinDLL("user32", use_last_error=True)
-        # 主窗口标题带版本号（如“12306 选票助手（公开版） v1.4.3”），按既有标题前缀查找：
+        # 主窗口标题可能带版本号（vX.Y.Z），按既有标题前缀查找：
         # 精确匹配兼容旧窗口；仅匹配“<title> v...”避免个人版/公开版互相误唤。
         enum_proc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
         user32.EnumWindows.argtypes = [enum_proc, ctypes.c_void_p]
