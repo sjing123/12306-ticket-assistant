@@ -108,6 +108,23 @@ class UpdateCheckTest(unittest.TestCase):
         self.assertEqual(info["source"], "raw")
         self.assertEqual(get_text.call_args.kwargs.get("timeout"), 2.5)
 
+    def test_fallbacks_also_read_main_version_not_old_release(self):
+        import base64
+        import update_check as uc
+        with patch.object(uc, "_get_text", side_effect=[RuntimeError("raw blocked"), "1.6.2\n"]) as get_text, \
+                patch.object(uc, "_get_json", side_effect=AssertionError("API should not be called")):
+            info = uc.fetch_latest_version(timeout=2.5)
+        self.assertEqual(info["tag"], "v1.6.2")
+        self.assertEqual(info["source"], "cdn")
+        self.assertEqual(get_text.call_count, 2)
+        encoded = base64.b64encode(b"1.6.3\n").decode("ascii")
+        with patch.object(uc, "_get_text", side_effect=RuntimeError("blocked")), \
+                patch.object(uc, "_get_json", return_value={"content": encoded, "encoding": "base64"}) as get_json:
+            info = uc.fetch_latest_version(timeout=2.5)
+        self.assertEqual(info["tag"], "v1.6.3")
+        self.assertEqual(info["source"], "github_api")
+        self.assertIn("contents/VERSION?ref=main", get_json.call_args.args[0])
+
 
 class ProfileAndPresaleTest(unittest.TestCase):
     def test_default_presale_keepalive_depends_on_profile(self):

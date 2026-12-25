@@ -1,5 +1,10 @@
 # 更新日志
 
+## v1.6.2 - 2026-12-25
+
+- 修复「检查新版本」偶尔显示 1.3、偶尔显示 1.6：此前 raw `main/VERSION` 失败会回退 GitHub Releases API，而历史 Release 停在 v1.3.3。现在版本号**只以公开仓库主分支 `main/VERSION` 为准**：raw.githubusercontent → jsDelivr CDN → GitHub API contents?ref=main（base64）三通道回退；不再读取 releases/latest 或 tags。
+- 三个通道都失败时提示「暂时无法连接 GitHub 获取公开仓库 main/VERSION」，不再显示可能过期的版本号；手动查看链接改为仓库主页。
+
 ## v1.6.1 - 2026-12-25
 
 - **检查新版本提速**：优先读取 `raw.githubusercontent.com/sjing123/12306-ticket-assistant/main/VERSION`（小文件，本机实测约 0.64 秒），不再先查滞后/可能慢的 GitHub Releases API；仅 raw 失败时回退 releases/tags API（各自 ≤1.5 秒）；默认超时降至 2.5 秒。同时不再被旧 Release v1.3.3 的标签误导。
