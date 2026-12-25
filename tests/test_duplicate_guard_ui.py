@@ -74,6 +74,13 @@ class SingleInstanceLockTest(unittest.TestCase):
         )
         self.assertIn("公开版", WINDOW_TITLE)
 
+    def test_window_title_includes_version(self):
+        from pathlib import Path
+        import app as app_module
+        from single_instance import WINDOW_TITLE
+        version = (Path(__file__).resolve().parent.parent / "VERSION").read_text(encoding="utf-8").strip()
+        self.assertEqual(app_module.APP_TITLE, "%s v%s" % (WINDOW_TITLE, version))
+
     def test_second_lock_same_name_is_denied_until_release(self):
         name = "Local\\Ticket12306Test-" + uuid.uuid4().hex
         first = SingleInstanceLock(name)

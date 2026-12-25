@@ -79,6 +79,18 @@ CONFIG_FILE = os.path.join(HERE, "config.yaml")
 LOG_DIR = os.path.join(HERE, "cache", "logs")
 PREF_FILE = os.path.join(HERE, "cache", "ui_preferences.json")
 
+
+def _read_app_version() -> str:
+    try:
+        with open(os.path.join(HERE, "VERSION"), "r", encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return ""
+
+
+APP_VERSION = _read_app_version()
+APP_TITLE = "12306 选票助手（公开版）" + ((" v%s" % APP_VERSION) if APP_VERSION else "")
+
 CARD = SURFACE
 STATION_ALIAS_RULES = read_station_aliases_config(CONFIG_FILE)
 
@@ -597,7 +609,7 @@ class TimeRangePicker(ttk.Frame):
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("12306 选票助手（公开版）")
+        self.title(APP_TITLE)
         screen_w = self.winfo_screenwidth()
         screen_h = self.winfo_screenheight()
         win_w = min(1220, max(980, screen_w - 80))
@@ -3241,7 +3253,7 @@ class App(tk.Tk):
                 tray = SystemTray(
                     on_show=lambda: self.events.put(("tray_action", "show")),
                     on_exit=lambda: self.events.put(("tray_action", "exit")),
-                    title="12306 选票助手（公开版）",
+                    title=APP_TITLE,
                     name="ticket12306_public",
                 )
             except Exception:
@@ -3267,7 +3279,7 @@ class App(tk.Tk):
                 "双击托盘图标重新打开，右键可退出程序。"
             )
             try:
-                tray.notify("12306 选票助手", "已最小化到托盘，程序继续运行；预约启动仍会生效。")
+                tray.notify(APP_TITLE, "已最小化到托盘，程序继续运行；预约启动仍会生效。")
             except Exception:
                 pass
         return True

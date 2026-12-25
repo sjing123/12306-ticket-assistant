@@ -1,5 +1,11 @@
 # 更新日志
 
+## v1.4.3 - 2026-12-25
+
+- 窗口标题与托盘提示带版本号：`12306 选票助手（公开版） v1.4.3`（`APP_TITLE` 从 VERSION 读取），便于区分运行中的旧/新版本；独立互斥体与公开版专属基础标题保持不变。
+- `single_instance.activate_existing_window()` 改为 `EnumWindows` 按 `title` / `title + " v..."` 前缀查找，兼容旧版固定标题窗口，且不会误唤个人版窗口（个人版基础标题不带“（公开版）”）。
+- 配套协作提效 Phase 0：工作区 `tools/dev.py` 提供 `status / quick / full / docs`（`full` 并行跑两版全量并只回显摘要）；`tests/test_duplicate_guard_ui.py` 新增窗口标题带版本断言；全量测试通过数见交付记录。
+
 ## v1.4.2 - 2026-12-24
 
 - 关闭窗口不再默认隐藏到托盘：新增 `close_confirm.py`（`CloseConfirmDialog` / `ask_close_action`），每次点窗口右上角关闭都弹对话框询问「保留到托盘」「退出程序」「取消」；不选不做任何操作（Esc/关闭对话框等同取消）。

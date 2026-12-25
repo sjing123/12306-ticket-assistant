@@ -115,9 +115,31 @@ def activate_existing_window(title: str = WINDOW_TITLE) -> bool:
         return False
     try:
         user32 = ctypes.WinDLL("user32", use_last_error=True)
-        user32.FindWindowW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p]
-        user32.FindWindowW.restype = ctypes.c_void_p
-        hwnd = user32.FindWindowW(None, title)
+        # 主窗口标题带版本号（如“12306 选票助手（公开版） v1.4.3”），按既有标题前缀查找：
+        # 精确匹配兼容旧窗口；仅匹配“<title> v...”避免个人版/公开版互相误唤。
+        enum_proc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+        user32.EnumWindows.argtypes = [enum_proc, ctypes.c_void_p]
+        user32.EnumWindows.restype = ctypes.c_bool
+        user32.GetWindowTextLengthW.argtypes = [ctypes.c_void_p]
+        user32.GetWindowTextLengthW.restype = ctypes.c_int
+        user32.GetWindowTextW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+        user32.GetWindowTextW.restype = ctypes.c_int
+        matched = []
+
+        def _visit(hwnd, _lparam):
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length <= 0:
+                return True
+            buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buf, length + 1)
+            text = buf.value or ""
+            if text == title or text.startswith(title + " v"):
+                matched.append(hwnd)
+                return False
+            return True
+
+        user32.EnumWindows(enum_proc(_visit), None)
+        hwnd = matched[0] if matched else None
         if not hwnd:
             return False
         user32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]

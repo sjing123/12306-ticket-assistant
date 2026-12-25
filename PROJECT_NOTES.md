@@ -171,3 +171,9 @@ python -m PyInstaller --noconfirm --clean --distpath "$root\dist_onedir_new" --w
 
 - 同步个人版 v1.36.2：新增 `close_confirm.py`；公开版 `app.py` 导为 `ask_close_action`，拆出 `_ensure_tray()`（公开版托盘 title/name 仍为「12306 选票助手（公开版）」/`ticket12306_public`），`_hide_to_tray()` 复用；`_on_close()` 非显式退出先 `ask_close_action(self, tray_available=tray is not None)`：cancel→返回保持窗口；tray→隐藏到托盘；exit→继续原有退出确认流程（运行中/临界区/检查中行为不变）。托盘右键退出显式绕过弹窗。
 - 测试：`tests/test_scenario_tray.py` 同步个人版新增/调整（patch ask_close_action；三按钮对话框；托盘不可用回退）；模块 10 项通过；VERSION 1.4.2。
+
+## v1.4.3 提效 Phase 0：窗口标题带版本 + dev.py 工具（2026-12-25）
+
+- 公开版 `app.py`：新增 `_read_app_version()`/`APP_VERSION`，`APP_TITLE = "12306 选票助手（公开版） v<版本>"`；窗口标题、托盘 title（`name="ticket12306_public"` 不变）、托盘 notify 使用 `APP_TITLE`；`single_instance.WINDOW_TITLE` 基础标题与独立互斥体 `Local\12306TicketAssistant.Public.Desktop.SingleInstance` 保持 v1.4.1 设定；`activate_existing_window()` 改 `EnumWindows` 前缀匹配 `title` 或 `title + " v..."`。
+- 工作区 `tools/dev.py`（Phase 0）：`status`/`quick`/`full`/`docs`，`full` 并行跑个人版+公开版全量，日志写 `work/logs/`，屏幕仅摘要并校验生产日志字节数不变；`AGENTS.md` 增三档验证约定。
+- 测试：`tests/test_duplicate_guard_ui.py` 增 `test_window_title_includes_version`；`dev.py quick` 通过（个人 11 项/公开 12 项）；`dev.py full`：个人 359 项通过（71.4s）、公开 **285 项通过**（72.5s），并行总耗时 74.4s，生产日志大小未变；证据 `work/phase0_full_20261225.log` 与 `work/logs/full_*.log`；提交与推送记录见交付文档。
