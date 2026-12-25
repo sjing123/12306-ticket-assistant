@@ -224,6 +224,40 @@ class MinimizedCloseTest(unittest.TestCase):
         self.assertIn("ask:normal", events)
         self.assertIn("shutdown", events)
 
+    def test_close_confirm_dialog_is_visible_and_returns_without_hanging(self):
+        import time
+        import tkinter as tk
+        try:
+            root = tk.Tk()
+        except Exception:
+            self.skipTest("Tk display not available")
+        root.withdraw()
+        from close_confirm import CloseConfirmDialog, ask_close_action
+        seen = {}
+
+        def interact():
+            for widget in root.winfo_children():
+                if isinstance(widget, CloseConfirmDialog):
+                    seen["viewable"] = bool(widget.winfo_viewable())
+                    seen["topmost"] = bool(widget.attributes("-topmost"))
+                    widget.action_buttons["cancel"].invoke()
+                    return
+            root.after(30, interact)
+
+        try:
+            root.after(120, interact)
+            started = time.monotonic()
+            result = ask_close_action(root, tray_available=True)
+            elapsed = time.monotonic() - started
+            self.assertEqual(result, "cancel")
+            self.assertTrue(seen.get("viewable"), "关闭确认框必须可见，不能卡在 wait_visibility")
+            self.assertLess(elapsed, 3.0)
+        finally:
+            try:
+                root.destroy()
+            except Exception:
+                pass
+
 
 if __name__ == "__main__":
     unittest.main()

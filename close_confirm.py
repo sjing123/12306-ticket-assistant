@@ -110,10 +110,6 @@ def ask_close_action(app, *, tray_available: bool = True) -> str:
         except Exception:
             pass
         try:
-            dialog.wait_visibility()
-        except Exception:
-            pass
-        try:
             dialog.grab_set()
         except Exception:
             pass

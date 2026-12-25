@@ -184,3 +184,4 @@ python -m PyInstaller --noconfirm --clean --distpath "$root\dist_onedir_new" --w
 - v1.6.1：检查新版本改 raw `main/VERSION` 优先（实测约 0.64s，避免旧 Release v1.3.3 与 API 回退慢），超时 2.5s；主窗口顶栏与「更多」菜单新增「检查新版本」直达按钮（检查中显示禁用状态），不再只藏在托盘。
 - v1.6.2：统一检查新版本来源为公开仓库主分支 `main/VERSION`（raw → jsDelivr CDN → GitHub API contents?ref=main base64），彻底移除 releases/latest 与 tags 读取，修复在 1.3 与 1.6 之间跳动的问题；失败时明确提示无法获取 main/VERSION。
 - v1.6.3：修复最小化后点关闭退不出、再次启动唤不起的问题——`_on_close` 先还原窗口再弹确认；`CloseConfirmDialog` 对不可见/最小化父窗口取消 transient、屏幕居中、短暂 topmost/wait_visibility；`single_instance` 新增命名事件 signal/consume，`activate_existing_window` 区分最小化/隐藏窗口并通知已有进程在 Tk 线程 deiconify；新增回归测试。
+- v1.6.4：修复 v1.6.3 中 `wait_visibility()` 对已可见关闭确认框永久阻塞导致直接点 X 卡死；移除该调用，新增真实 Tk 关闭确认框可见/返回回归测试。
