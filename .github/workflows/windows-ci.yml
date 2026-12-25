@@ -1,0 +1,40 @@
+name: Windows CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-dev.txt
+
+      - name: Byte-compile runtime modules
+        run: |
+          python -m compileall -q app.py app_accounts_mixin.py app_helpers.py app_preferences.py app_preview_mixin.py engine.py engine_support.py engine_telemetry.py telemetry.py run_history.py error_guidance.py update_check.py ui_build_mixin.py ui_dialogs.py ticket_core
+
+      - name: Lightweight lint (critical ruff rules)
+        run: ruff check --select E9,F63,F7 .
+
+      - name: Unit tests (public profile)
+        env:
+          PYTHONIOENCODING: utf-8
+          TICKET12306_TELEMETRY: "0"
+        run: python -B -m unittest discover -s tests -p "test_*.py"
