@@ -34,7 +34,26 @@ jobs:
         run: ruff check --select E9,F63,F7 .
 
       - name: Unit tests (public profile)
+        shell: pwsh
         env:
           PYTHONIOENCODING: utf-8
           TICKET12306_TELEMETRY: "0"
-        run: python -B -m unittest discover -s tests -p "test_*.py"
+        run: |
+          python -B -m unittest discover -s tests -p "test_*.py" 2>&1 | Tee-Object -FilePath unittest-output.txt
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            $lines = Get-Content unittest-output.txt
+            $tail = ($lines | Select-Object -Last 120) -join "`n"
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value ("## unittest failure tail`n``````text`n" + $tail + "`n``````")
+            $lines | Where-Object { $_ -match '^(FAIL|ERROR):|AssertionError|^Ran |^FAILED' } | Select-Object -First 25 | ForEach-Object {
+              $safe = ($_ -replace '%','%25' -replace "`r",'%0D' -replace "`n",'%0A')
+              Write-Host "::error::$safe"
+            }
+            if (-not ($lines | Where-Object { $_ -match '^(FAIL|ERROR):' })) {
+              $lines | Select-Object -Last 12 | ForEach-Object {
+                $safe = ($_ -replace '%','%25' -replace "`r",'%0D' -replace "`n",'%0A')
+                Write-Host "::error::tail: $safe"
+              }
+            }
+          }
+          exit $code
