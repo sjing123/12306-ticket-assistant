@@ -18,6 +18,7 @@ from engine import TaskCoordinator
 from errors import ConfigError, TicketError
 from logging_utils import configure_logging, redact_text
 from notify import AsyncNotifier
+from profile_config import IS_PUBLIC
 from settings import load_config, resolve_station_codes
 from server_clock import sale_start_datetime
 from state import OrderJournal
@@ -96,8 +97,9 @@ def build_parser() -> argparse.ArgumentParser:
                        help="首次命中后走到确认占座前停下，用于验证链路")
     group.add_argument("--sale", action="store_true",
                        help="开售模式：按出发站起售时间提前待命，到点冲刺查票并自动下单")
-    group.add_argument("--observe", action="store_true",
-                       help="只读观测（dry-run）：按开售节奏精确校时/边界探测/查票，命中只记录 would_hit，绝不下单")
+    if not IS_PUBLIC:
+        group.add_argument("--observe", action="store_true",
+                           help="只读观测（dry-run）：按开售节奏精确校时/边界探测/查票，命中只记录 would_hit，绝不下单")
     parser.add_argument("--account", action="append", default=[],
                         help="只使用指定账号；可重复传入")
     parser.add_argument("--experiment-tag", default="",
@@ -155,7 +157,7 @@ def main(argv=None) -> int:
     mode = (
         MODE_WATCH if args.dry_run
         else (
-            MODE_OBSERVE if args.observe
+            MODE_OBSERVE if getattr(args, "observe", False)
             else (MODE_VALIDATE if args.no_confirm else (MODE_SALE if args.sale else MODE_BUY))
         )
     )

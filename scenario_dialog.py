@@ -6,6 +6,7 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 
 from scenario_store import PRESET_NAMES, scenario_sale_datetime
+from profile_config import IS_PUBLIC
 from ui_dialogs import TimePicker
 from ui_kit import (
     BG, Card, DialogHeader, MUTED, PRIMARY_DARK, ROW_BG, SURFACE, TEXT, TEXT_SECONDARY,
@@ -16,6 +17,7 @@ class ScenarioDialog(tk.Toplevel):
     def __init__(self, app):
         super().__init__(app)
         self.app = app
+        self.observe_available = not IS_PUBLIC
         self.title("场景方案库")
         self.configure(bg=BG)
         self.transient(app)
@@ -91,9 +93,11 @@ class ScenarioDialog(tk.Toplevel):
         self.lead_var = tk.StringVar(value="3")
         ttk.Spinbox(opt_row, from_=1, to=60, textvariable=self.lead_var, width=5,
                     command=self._update_hint).pack(side="left", padx=(6, 16))
-        ttk.Checkbutton(
-            opt_row, text="到点只读观测（不下单）", variable=self.observe_var,
-        ).pack(side="left")
+        if self.observe_available:
+            self.observe_check = ttk.Checkbutton(
+                opt_row, text="到点只读观测（不下单）", variable=self.observe_var,
+            )
+            self.observe_check.pack(side="left")
 
         self.hint_var = tk.StringVar(value="")
         tk.Label(right, textvariable=self.hint_var, bg=SURFACE, fg=PRIMARY_DARK,
@@ -147,7 +151,9 @@ class ScenarioDialog(tk.Toplevel):
             sale_text = sale_dt.strftime("%Y-%m-%d %H:%M")
         except Exception as exc:
             sale_text = "开售时间无效：%s" % exc
-        mode = "只读观测（不下单）" if record.get("auto_mode") == "observe" else "开售抢票"
+        mode = "只读观测（不下单）" if (
+            self.observe_available and record.get("auto_mode") == "observe"
+        ) else "开售抢票"
         schedule = (
             "预约：开售前 %s 分钟自动开始（%s）" % (record.get("lead_minutes", 3), mode)
             if record.get("auto_start") else "预约：未启用"
@@ -181,7 +187,7 @@ class ScenarioDialog(tk.Toplevel):
         self.sale_date_var.set(str(record.get("sale_date", "")))
         self.lead_var.set(str(record.get("lead_minutes", 3)))
         self.auto_var.set(bool(record.get("auto_start", False)))
-        self.observe_var.set(record.get("auto_mode") == "observe")
+        self.observe_var.set(bool(self.observe_available and record.get("auto_mode") == "observe"))
         self.detail_var.set(self._summary(name))
         self._update_hint()
 
@@ -197,7 +203,10 @@ class ScenarioDialog(tk.Toplevel):
                 lead = int(float(self.lead_var.get()))
                 self.hint_var.set(
                     "「%s」将在开售前 %d 分钟自动载入并开始%s；程序需保持运行（最小化到托盘也会继续计时）。"
-                    % (name, lead, "只读观测" if self.observe_var.get() else "开售抢票")
+                    % (
+                        name, lead,
+                        "只读观测" if (self.observe_available and self.observe_var.get()) else "开售抢票",
+                    )
                 )
             else:
                 self.hint_var.set("提示：保存后勾选「预约自动开始」，到开售前几分钟自动载入并待命。")
@@ -215,7 +224,7 @@ class ScenarioDialog(tk.Toplevel):
                 sale_time=str(self.sale_time_var.get() or "").strip(),
                 lead_minutes=self.lead_var.get(),
                 auto_start=bool(self.auto_var.get()),
-                auto_mode="observe" if self.observe_var.get() else "sale",
+                auto_mode="observe" if (self.observe_available and self.observe_var.get()) else "sale",
             )
         except Exception as exc:
             messagebox.showwarning("保存方案失败", str(exc), parent=self)

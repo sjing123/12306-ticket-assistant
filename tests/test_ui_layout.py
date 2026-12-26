@@ -80,6 +80,14 @@ class AppStartupOrderTest(unittest.TestCase):
             dialog = app_module.SaleModeDialog(root, target)
             dialog.update_idletasks()
             dialog.update()
+            from profile_config import IS_PUBLIC
+            if IS_PUBLIC:
+                self.assertFalse(hasattr(dialog, "observe_check"), "公开版开售弹窗不应出现只读观测入口")
+                self.assertNotIn("只读观测", str(dialog.mode_banner.cget("text")))
+                self.assertNotIn("只读观测", dialog.plan_var.get())
+                self.assertEqual(dialog.title(), "开售模式 · 预约开抢【真实下单】")
+            else:
+                self.assertTrue(hasattr(dialog, "observe_check"))
             actions = dialog._actions_frame
             actions_bottom = actions.winfo_y() + actions.winfo_height()
             viewport_h = dialog.sale_scroll.canvas.winfo_height()

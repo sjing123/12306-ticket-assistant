@@ -107,10 +107,12 @@ def _sale_short_lead_notice(sale_dt, now=None) -> str:
     )
 
 
-def sale_mode_banner_text(observe_only: bool) -> str:
+def sale_mode_banner_text(observe_only: bool, *, show_observe_hint: bool = True) -> str:
     """开售弹窗顶部的模式提示，真实下单用醒目警示，观测用安全说明。"""
     if observe_only:
         return "✓ 当前为【只读观测】：只记录命中与轨迹，不下单、不占座、不消耗退票次数；适合实验。"
+    if not show_observe_hint:
+        return "⚠ 当前为【真实开售抢票】：命中后会提交订单并占用席位（30 分钟内需付款）。"
     return (
         "⚠ 当前为【真实开售抢票】：命中后会提交订单并占用席位（30 分钟内需付款）；"
         "仅做实验请先勾选上方“只读观测”。"
@@ -167,4 +169,3 @@ def _format_wait(seconds: float) -> str:
     if minutes:
         return "%d分%02d秒" % (minutes, secs)
     return "%d秒" % secs
-

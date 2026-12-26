@@ -191,15 +191,33 @@ class ScenarioAppTest(unittest.TestCase):
             _cleanup(app)
 
     def test_scheduler_observe_mode_and_missed_deadline(self):
-        app, record = self._scheduled_app("observe")
-        try:
-            epoch = scenario_sale_datetime(record).timestamp()
-            app.account_status = {"账号A": "有效"}
-            app.account_contacts = {"账号A": ["张三"]}
-            self.assertEqual(app._run_scheduled_scenarios(now=epoch - 30), "返校")
-            self.assertEqual(app.start.call_args.args[0], "observe")
-        finally:
-            _cleanup(app)
+        from profile_config import IS_PUBLIC
+        if IS_PUBLIC:
+            # 公开版不提供只读观测：保存入口拒绝；旧方案记录也不能被静默改成真实下单。
+            with self.assertRaises(ValueError):
+                make_scenario("返校", {}, sale_time="10:00", auto_mode="observe")
+            app, record = self._scheduled_app("sale")
+            try:
+                record["auto_mode"] = "observe"
+                epoch = scenario_sale_datetime(record).timestamp()
+                app.account_status = {"账号A": "有效"}
+                app.account_contacts = {"账号A": ["张三"]}
+                self.assertIsNone(app._run_scheduled_scenarios(now=epoch - 30))
+                app.start.assert_not_called()
+                logged = [call.args[0] for call in app.log.call_args_list]
+                self.assertTrue(any("公开版不支持" in line for line in logged))
+            finally:
+                _cleanup(app)
+        else:
+            app, record = self._scheduled_app("observe")
+            try:
+                epoch = scenario_sale_datetime(record).timestamp()
+                app.account_status = {"账号A": "有效"}
+                app.account_contacts = {"账号A": ["张三"]}
+                self.assertEqual(app._run_scheduled_scenarios(now=epoch - 30), "返校")
+                self.assertEqual(app.start.call_args.args[0], "observe")
+            finally:
+                _cleanup(app)
         app2, record2 = self._scheduled_app("sale")
         try:
             epoch2 = scenario_sale_datetime(record2).timestamp()
@@ -341,6 +359,11 @@ class ScenarioAppTest(unittest.TestCase):
             app.contact_ticket_vars = {"张三": tk.StringVar(value="成人票")}
             dialog = ScenarioDialog(app)
             try:
+                from profile_config import IS_PUBLIC
+                if IS_PUBLIC:
+                    self.assertFalse(hasattr(dialog, "observe_check"), "公开版场景方案不应出现只读观测入口")
+                else:
+                    self.assertTrue(hasattr(dialog, "observe_check"))
                 from ui_dialogs import TimePicker
                 self.assertIsInstance(dialog.sale_time_picker, TimePicker)
                 self.assertEqual(str(dialog.sale_time_picker.hour_box.cget("state")), "readonly")

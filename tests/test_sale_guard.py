@@ -63,6 +63,9 @@ class PresaleDateGuardTest(unittest.TestCase):
         self.assertEqual(app_module._sale_short_lead_notice(sale, ts + 1), "")
         self.assertIn("真实开售抢票", app_module.sale_mode_banner_text(False))
         self.assertIn("只读观测", app_module.sale_mode_banner_text(True))
+        public_banner = app_module.sale_mode_banner_text(False, show_observe_hint=False)
+        self.assertIn("真实开售抢票", public_banner)
+        self.assertNotIn("只读观测", public_banner)
 
     def _fake_dialog(self, sale_dt):
         fake = SimpleNamespace()

@@ -12,6 +12,7 @@ import os
 import tempfile
 
 from runtime_paths import app_dir
+from profile_config import IS_PUBLIC
 from server_clock import estimate_sale_date, parse_china_datetime
 
 SCENARIO_FILE = os.path.join(app_dir(), "cache", "scenarios.json")
@@ -64,6 +65,8 @@ def make_scenario(
     mode = str(auto_mode or "sale")
     if mode not in AUTO_MODES:
         raise ValueError("自动启动模式只能是 sale（真实开售抢票）或 observe（只读观测）")
+    if mode == "observe" and IS_PUBLIC:
+        raise ValueError("公开版不提供只读观测模式")
     try:
         presale = int(presale_days)
     except (TypeError, ValueError) as exc:

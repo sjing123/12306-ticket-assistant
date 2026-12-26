@@ -1282,6 +1282,13 @@ class App(UiBuildMixin, AccountMixin, PreviewMixin, tk.Tk):
                     "预约方案「%s」无法计算开售时间：%s；请打开方案库修正。" % (name, exc),
                 )
                 continue
+            if IS_PUBLIC and record.get("auto_mode") == "observe":
+                # 公开版不提供只读观测；旧配置/复制来的方案不能静默改成真实下单。
+                self._schedule_log_once(
+                    "observe_unsupported:%s" % name,
+                    "预约方案「%s」启用了公开版不支持的只读观测模式，已跳过自动启动。" % name,
+                )
+                continue
             if record.get("last_triggered_sale_at") == sale_key:
                 continue
             try:

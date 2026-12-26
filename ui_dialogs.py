@@ -29,6 +29,7 @@ from login_qr import (
 )
 from logging_utils import redact_text
 from notify import send_all_sync
+from profile_config import IS_PUBLIC
 from query import train_type_key
 from server_clock import estimate_sale_date, format_china_time, parse_china_datetime
 from settings import parse_notify, save_notify_config
@@ -155,6 +156,8 @@ class SaleModeDialog(tk.Toplevel):
     def __init__(self, app: App, target: TripTarget):
         super().__init__(app)
         self.app = app
+        # 公开版不提供只读观测入口（个人版保留）：弹窗、提示与启动都按 profile 收口。
+        self.observe_available = not IS_PUBLIC
         self.target = target
         self.title("开售模式 · 预约开抢")
         # 原 760×560 小于内部文字与节奏设置所需宽度，改为更宽松且可自由缩放。
@@ -309,20 +312,22 @@ class SaleModeDialog(tk.Toplevel):
             bg=SURFACE, fg=MUTED, font=("Microsoft YaHei UI", 8),
         ).pack(side="left", padx=(10, 0))
 
-        observe_row = tk.Frame(body, bg=SURFACE)
-        observe_row.pack(fill="x", pady=(0, 8))
-        tk.Checkbutton(
-            observe_row, text="只读观测（dry-run，不下单）", variable=self.observe_var,
-            command=self._on_observe_toggle, bg=SURFACE, fg=PRIMARY_DARK,
-            activebackground=SURFACE, activeforeground=PRIMARY_DARK,
-            selectcolor=SURFACE, highlightthickness=0, bd=0,
-            font=("Microsoft YaHei UI", 10, "bold"), cursor="hand2",
-        ).pack(side="left")
-        tk.Label(
-            observe_row,
-            text="按同样开售节奏查票，命中只记录 would_hit 和状态轨迹；不提交订单、不占座、不消耗退票次数。",
-            bg=SURFACE, fg=MUTED, font=("Microsoft YaHei UI", 8),
-        ).pack(side="left", padx=(10, 0))
+        if self.observe_available:
+            observe_row = tk.Frame(body, bg=SURFACE)
+            observe_row.pack(fill="x", pady=(0, 8))
+            self.observe_check = tk.Checkbutton(
+                observe_row, text="只读观测（dry-run，不下单）", variable=self.observe_var,
+                command=self._on_observe_toggle, bg=SURFACE, fg=PRIMARY_DARK,
+                activebackground=SURFACE, activeforeground=PRIMARY_DARK,
+                selectcolor=SURFACE, highlightthickness=0, bd=0,
+                font=("Microsoft YaHei UI", 10, "bold"), cursor="hand2",
+            )
+            self.observe_check.pack(side="left")
+            tk.Label(
+                observe_row,
+                text="按同样开售节奏查票，命中只记录 would_hit 和状态轨迹；不提交订单、不占座、不消耗退票次数。",
+                bg=SURFACE, fg=MUTED, font=("Microsoft YaHei UI", 8),
+            ).pack(side="left", padx=(10, 0))
 
         # 模式高亮条：真实下单用红色警示，只读观测用绿色说明，避免忘勾只读观测。
         self.mode_banner = tk.Label(
@@ -472,7 +477,7 @@ class SaleModeDialog(tk.Toplevel):
             self.target,
             self.sale_date_var.get() if hasattr(self, "sale_date_var") else "",
             self.sale_time_var.get() if hasattr(self, "sale_time_var") else "",
-            bool(self.observe_var.get()) if hasattr(self, "observe_var") else False,
+            bool(self.observe_available and self.observe_var.get()) if hasattr(self, "observe_var") else False,
         )
 
     def _experiment_tag_choices(self) -> list[str]:
@@ -559,6 +564,9 @@ class SaleModeDialog(tk.Toplevel):
         self._update_plan()
 
     def _on_observe_toggle(self):
+        if not getattr(self, "observe_available", False):
+            self.observe_var.set(False)
+            return
         # 观测默认用 60 秒冲刺（+30 秒自动停止），避免默认 180 秒长跑触发 HTML 风控页。
         if self.observe_var.get():
             try:
@@ -639,7 +647,9 @@ class SaleModeDialog(tk.Toplevel):
             plan += "\n极速开售：仅开售窗口取消 3 秒/2.4 秒下限，交易默认 0.05 秒；限流自动退避并冷却。"
         else:
             plan += "\n标准节奏：保持原有保守下限；限流自动退避。"
-        observe_only = bool(self.observe_var.get()) if hasattr(self, "observe_var") else False
+        observe_only = bool(
+            getattr(self, "observe_available", False) and hasattr(self, "observe_var") and self.observe_var.get()
+        )
         if observe_only:
             plan += "\n只读观测（dry-run）：只记录 would_hit 与状态轨迹，不提交订单、不占座、不消耗退票次数。"
             if hasattr(self, "mode_banner"):
@@ -652,7 +662,9 @@ class SaleModeDialog(tk.Toplevel):
         else:
             if hasattr(self, "mode_banner"):
                 self.mode_banner.configure(
-                    text=sale_mode_banner_text(False), bg=RED_SOFT, fg=RED_DARK,
+                    text=sale_mode_banner_text(
+                        False, show_observe_hint=getattr(self, "observe_available", True)
+                    ), bg=RED_SOFT, fg=RED_DARK,
                 )
                 self.title("开售模式 · 预约开抢【真实下单】")
             if hasattr(self, "start_btn"):
@@ -703,7 +715,9 @@ class SaleModeDialog(tk.Toplevel):
                 self.app._last_turbo_interval = self.interval_var.get()
             except Exception:
                 pass
-        observe_only = bool(self.observe_var.get()) if hasattr(self, "observe_var") else False
+        observe_only = bool(
+            getattr(self, "observe_available", False) and hasattr(self, "observe_var") and self.observe_var.get()
+        )
         experiment_tag = (
             " ".join(str(self.experiment_tag_var.get() or "").split())[:60]
             if hasattr(self, "experiment_tag_var") else ""
