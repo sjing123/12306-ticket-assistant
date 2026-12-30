@@ -189,3 +189,4 @@ python -m PyInstaller --noconfirm --clean --distpath "$root\dist_onedir_new" --w
 - v1.6.6：修复 Windows GitHub Actions 测试失败——`test_ui_layout.py` 不再硬编码 760px 高度，按 `max(520, screen_h-80)` 断言自适应高度；内容超高时要求纵向滚动条并验证可滚动到底部按钮；新增 768 高屏幕模拟回归测试。
 - v1.6.7：修复 v1.6.6 测试在远程 768 高屏分支的 `AttributeError`（ScrollFrame 无 canvasy → 改用 `sale_scroll.canvas.canvasy(0)`）；workflow 增失败注解和 Step Summary 便于后续远程诊断。
 - v1.6.8：公开版隐藏只读观测入口（`SaleModeDialog` 不再显示观测复选框/提示/计划，场景方案库隐藏并拒绝 observe，旧 observe 预约方案跳过而非转真实下单，CLI 不注册 `--observe`）；个人版保留。README 与 v1.6.8 Release 已用公开版 v1.6.8 重新截取并上传截图（开售弹窗不含只读观测）。
+- v1.6.9：同步母版 v1.38.9 两项改动——多候选车次轮换（确认占座被容量原因拒绝后该车次冷却 2.5 秒，下一轮优先尝试其他已勾选候选车次，无可用候选时回退原车次；开售边界探测命中被拒同样记录冷却）与「本轮战报」弹窗自适应（正文纵向滚动，按内容适配屏幕可用高度，操作与底部按钮固定可见）。

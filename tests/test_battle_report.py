@@ -5,7 +5,7 @@ from __future__ import annotations
 import tkinter as tk
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from battle_report import build_battle_report, suggest_relaxations
 from domain import (
@@ -168,6 +168,73 @@ class ResultCardDialogTest(unittest.TestCase):
                 dialog.destroy()
             except Exception:
                 pass
+            root.destroy()
+
+    def test_long_report_auto_fits_screen_and_keeps_buttons_visible(self):
+        """长战报：屏幕够高自动展开；超出屏幕才出现滚动条，底部按钮固定可见。"""
+        try:
+            root = tk.Tk()
+        except Exception:
+            self.skipTest("Tk display not available")
+        root.geometry("300x200+0+0")
+        root.update()
+        job = RunnerJob("账号A", "cookie", make_target(), MODE_SALE)
+        outcome = RunOutcome(
+            OUTCOME_STOPPED, message="已停止", battle_report=t3647_record(),
+        )
+        summary = {
+            "title": "本轮未抢到票（1 个账号）：长内容测试",
+            "tone": "warn",
+            "can_retry": True,
+            "actions": [
+                "建议一：放宽席别或时间窗后重查，这是一条很长的建议，用来验证自动换行与滚动。",
+                "建议二：继续蹲守，开售后每隔几秒检查一次余票。",
+            ],
+            "lines": [
+                "第%02d行：这是一段比较长的战报说明，用来验证弹窗内容增多时是否会完整显示，"
+                "而不是把底部按钮裁剪掉。" % i
+                for i in range(1, 31)
+            ],
+        }
+        dialog = None
+        try:
+            with patch("result_card_dialog.build_battle_report", return_value=summary):
+                from result_card_dialog import ResultCardDialog
+                dialog = ResultCardDialog(root, [(job, outcome)], stop_requested=True)
+            dialog.update_idletasks()
+            dialog.update()
+            self.assertLessEqual(dialog.winfo_height(), max(360, dialog.winfo_screenheight() - 80))
+            footer_bottom = dialog._footer.winfo_rooty() - dialog.winfo_rooty() + dialog._footer.winfo_height()
+            self.assertLessEqual(footer_bottom, dialog.winfo_height() + 1)
+            for button in dialog.action_buttons.values():
+                bottom = button.winfo_rooty() - dialog.winfo_rooty() + button.winfo_height()
+                self.assertLessEqual(bottom, dialog.winfo_height() + 1)
+            scroll = dialog._content_scroll
+            if scroll.inner.winfo_reqheight() > scroll.canvas.winfo_height() + 1:
+                self.assertTrue(scroll.vscroll.winfo_ismapped())
+                scroll.canvas.yview_moveto(1.0)
+                dialog.update_idletasks()
+                dialog.update()
+                self.assertGreaterEqual(
+                    scroll.canvas.canvasy(0) + scroll.canvas.winfo_height() + 2,
+                    scroll.inner.winfo_reqheight(),
+                )
+            else:
+                self.assertFalse(scroll.vscroll.winfo_ismapped())
+            # 模拟 GitHub/小屏 Windows 768 高：窗口被限制在可用高度内，按钮仍固定可见。
+            dialog.winfo_screenheight = lambda: 768
+            dialog._fit_dialog_height()
+            dialog.update_idletasks()
+            dialog.update()
+            self.assertLessEqual(dialog.winfo_height(), 688)
+            footer_bottom = dialog._footer.winfo_rooty() - dialog.winfo_rooty() + dialog._footer.winfo_height()
+            self.assertLessEqual(footer_bottom, dialog.winfo_height() + 1)
+        finally:
+            if dialog is not None:
+                try:
+                    dialog.destroy()
+                except Exception:
+                    pass
             root.destroy()
 
 

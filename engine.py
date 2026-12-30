@@ -68,6 +68,17 @@ TURBO_MIN_REQUEST_GAP = 0.03
 TURBO_BURST_BEFORE = 0.30
 TURBO_BURST_AFTER = 0.70
 TURBO_BURST_PREWARM_LEAD = 4.0
+# 某车次确认占座被 12306 以「排队人数超过余票」等容量原因拒绝后，暂避一段时间，
+# 优先尝试用户勾选的其他候选车次；没有其他可用候选时仍会回退到原车次。
+REJECTED_TRAIN_COOLDOWN_SECONDS = 2.5
+_TRAIN_CAPACITY_REJECT_HINTS = (
+    "排队人数", "超过余票", "选择其他席别或车次", "余票不足", "无票", "售完", "售罄",
+)
+
+
+def _is_train_capacity_rejection(message: str) -> bool:
+    text = str(message or "")
+    return any(hint in text for hint in _TRAIN_CAPACITY_REJECT_HINTS)
 TURBO_BURST_CONNECTIONS = 4
 TURBO_BURST_STAGGER = 0.025
 TURBO_BURST_SESSION_GAP = 0.02
@@ -157,6 +168,7 @@ class AccountRunner(TelemetryMixin):
         self._sale_end_logged = False
         self._risk_cooldown_until = 0.0
         self._challenge_cooldown_until = 0.0
+        self._train_cooldowns: dict[str, float] = {}
         self._turbo_round_index = 0
         self._boundary_burst_done = False
         self._burst_sessions = []
@@ -411,6 +423,63 @@ class AccountRunner(TelemetryMixin):
         except Exception as exc:
             self._log(logging.ERROR, "写入待核对状态失败：%s", redact_text(exc))
 
+    def _active_train_cooldowns(self) -> set[str]:
+        now = time.monotonic()
+        for code in [key for key, until in self._train_cooldowns.items() if until <= now]:
+            self._train_cooldowns.pop(code, None)
+        return set(self._train_cooldowns)
+
+    def _pick_preferred_ticket(self, tickets, passenger_count: int):
+        """按车次/席别优先级选票；占座被拒的车次暂避，有备选时先试备选车次。"""
+        base_exclude = tuple(dict.fromkeys(str(code).strip().upper() for code in (self.target.exclude_trains or ()) if str(code).strip()))
+        preferences = dict(
+            passenger_count=passenger_count,
+            exclude_trains=base_exclude,
+            train_types=self.target.train_types,
+            depart_from=self.target.depart_from,
+            depart_to=self.target.depart_to,
+            arrive_from=self.target.arrive_from,
+            arrive_to=self.target.arrive_to,
+            sort_by=self.target.sort_by,
+        )
+        cooling = self._active_train_cooldowns()
+        if cooling:
+            rotated_exclude = base_exclude + tuple(sorted(code for code in cooling if code not in base_exclude))
+            hit, seat = pick(
+                tickets, self.target.trains, self.target.seats,
+                **dict(preferences, exclude_trains=rotated_exclude),
+            )
+            if hit:
+                return hit, seat
+        return pick(tickets, self.target.trains, self.target.seats, **preferences)
+
+    def _note_train_capacity_rejection(self, hit, outcome) -> bool:
+        """确认占座被拒（排队超余票等）时给该车次短暂冷却，下一轮优先换备选车次。"""
+        if outcome is None or getattr(outcome, "kind", None) != OUTCOME_RETRYABLE:
+            return False
+        message = str(getattr(outcome, "message", "") or "")
+        if not _is_train_capacity_rejection(message):
+            return False
+        code = str((hit or {}).get("train_code") or "").strip().upper()
+        if not code:
+            return False
+        if code not in {str(c).strip().upper() for c in (self.target.trains or ())}:
+            return False
+        self._train_cooldowns[code] = time.monotonic() + REJECTED_TRAIN_COOLDOWN_SECONDS
+        self._log(
+            logging.INFO,
+            "车次 %s 占座被拒（%s）；暂避 %.1f 秒，优先尝试其他候选车次",
+            code, redact_text(message), REJECTED_TRAIN_COOLDOWN_SECONDS,
+        )
+        try:
+            self.timeline.mark(
+                "train_capacity_cooldown", level=logging.DEBUG,
+                train_code=code, cooldown_s=REJECTED_TRAIN_COOLDOWN_SECONDS,
+            )
+        except Exception:
+            pass
+        return True
+
     # ---------------- 轮询 ----------------
 
     def _poll_loop(self, sess) -> RunOutcome:
@@ -559,16 +628,8 @@ class AccountRunner(TelemetryMixin):
                     if turbo_planned is not None:
                         # 一旦候选取自成匹配已查询组合的响应，就没有必要再查备选组合，
                         # 立即结束本轮去走下单链路（省去备选请求的间隔与 RTT）。
-                        early_hit, _early_seat = pick(
-                            collector.tickets(), self.target.trains, self.target.seats,
-                            passenger_count=passenger_count,
-                            exclude_trains=self.target.exclude_trains,
-                            train_types=self.target.train_types,
-                            depart_from=self.target.depart_from,
-                            depart_to=self.target.depart_to,
-                            arrive_from=self.target.arrive_from,
-                            arrive_to=self.target.arrive_to,
-                            sort_by=self.target.sort_by,
+                        early_hit, _early_seat = self._pick_preferred_ticket(
+                            collector.tickets(), passenger_count,
                         )
                         if early_hit:
                             actual_codes = (
@@ -613,16 +674,8 @@ class AccountRunner(TelemetryMixin):
                     )
                     route_dedupe_announced = True
                 page_count = len(allowed_tickets)
-                candidate_hit, candidate_seat = pick(
-                    allowed_tickets, self.target.trains, self.target.seats,
-                    passenger_count=passenger_count,
-                    exclude_trains=self.target.exclude_trains,
-                    train_types=self.target.train_types,
-                    depart_from=self.target.depart_from,
-                    depart_to=self.target.depart_to,
-                    arrive_from=self.target.arrive_from,
-                    arrive_to=self.target.arrive_to,
-                    sort_by=self.target.sort_by,
+                candidate_hit, candidate_seat = self._pick_preferred_ticket(
+                    allowed_tickets, passenger_count,
                 )
                 if candidate_hit:
                     hit, seat = candidate_hit, candidate_seat
@@ -889,6 +942,7 @@ class AccountRunner(TelemetryMixin):
                                 finally:
                                     self._settle_passenger_conflict(outcome)
                                 self._telemetry_order_outcome(outcome)
+                                self._note_train_capacity_rejection(hit, outcome)
                                 if outcome.kind == OUTCOME_RETRYABLE:
                                     delay = self._poll_period()
                                     periodic_delay = True
@@ -1550,6 +1604,7 @@ class AccountRunner(TelemetryMixin):
                 finally:
                     self._settle_passenger_conflict(outcome)
                 self._telemetry_order_outcome(outcome)
+                self._note_train_capacity_rejection(info["hit"], outcome)
             finally:
                 self._close_probe_session(order_sess)
             if outcome is None or outcome.kind == OUTCOME_RETRYABLE:

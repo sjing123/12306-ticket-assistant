@@ -315,6 +315,34 @@ class EngineGuardWiringTest(unittest.TestCase):
             "账号B", ("张三",), DATE, make_hit("G2", "10:00", "12:00", "02:00"),
         )[0], "ok")
 
+    def test_poll_loop_switches_to_next_priority_train_after_queue_rejection(self):
+        """第一优先车次被 12306 以排队超余票拒绝后，下一轮应换到第二优先车次。"""
+        guard = PassengerConflictGuard()
+        target = make_target(trains=("T3591", "T6291", "T8429"), seats=("二等座",))
+        runner = self._runner("账号A", target, guard, max_retry=2)
+        attempted = []
+
+        def fake_order(sess, hit, seat, route=None):
+            attempted.append((hit["train_code"], seat))
+            return RunOutcome(
+                OUTCOME_RETRYABLE,
+                message="确认占座未成立: 排队人数现已超过余票数，请您选择其他席别或车次。",
+            )
+
+        runner._execute_order = MagicMock(side_effect=fake_order)
+        hits = []
+        for code in ("T3591", "T6291", "T8429"):
+            hit = make_hit(code)
+            hit["secret_str"] = "secret-" + code
+            hits.append(hit)
+        with patch.multiple(
+            "engine",
+            discover_query_path=MagicMock(return_value="https://example.invalid/query"),
+            query=MagicMock(return_value=(hits, "")),
+        ):
+            runner._poll_loop(object())
+        self.assertEqual(attempted, [("T3591", "二等座"), ("T6291", "二等座")])
+
     def test_poll_loop_success_keeps_ordered_claim(self):
         guard = PassengerConflictGuard()
         runner = self._runner("账号A", make_target(), guard)
