@@ -117,8 +117,8 @@ def parse_runtime(raw) -> tuple[RuntimePolicy, NotifyConfig]:
     deadline = _number(raw.get("order_deadline", 45.0), "runtime.order_deadline", minimum=10.0, maximum=60.0)
     wait = _number(raw.get("order_wait_timeout", 120.0), "runtime.order_wait_timeout", minimum=10.0, maximum=600.0)
     max_backoff = _number(raw.get("max_backoff", 120.0), "runtime.max_backoff", minimum=interval, maximum=3600.0)
-    # 本版本 CLI 默认启用开售专属的“极速开售（无限制）”；显式写 turbo_sale: false 可回到标准节奏。
-    turbo_sale = raw.get("turbo_sale", True)
+    # 极速开售（无限制）默认关闭；需要时显式写 turbo_sale: true 开启。
+    turbo_sale = raw.get("turbo_sale", False)
     if not isinstance(turbo_sale, bool):
         raise ConfigError("runtime.turbo_sale 应为 true 或 false")
     sale_min = TURBO_SALE_MIN_INTERVAL if turbo_sale else STANDARD_SALE_MIN_INTERVAL
@@ -133,7 +133,7 @@ def parse_runtime(raw) -> tuple[RuntimePolicy, NotifyConfig]:
         minimum=TURBO_SALE_MIN_TRANSACTION_GAP, maximum=0.3,
     )
     sale_lead = _number(raw.get("sale_lead_seconds", 20.0), "runtime.sale_lead_seconds", minimum=0.0, maximum=600.0)
-    sale_window = _number(raw.get("sale_window_seconds", 180.0), "runtime.sale_window_seconds", minimum=10.0, maximum=1800.0)
+    sale_window = _number(raw.get("sale_window_seconds", 30.0), "runtime.sale_window_seconds", minimum=10.0, maximum=1800.0)
     success_policy = _text(raw.get("success_policy", "group"), "runtime.success_policy")
     if success_policy not in SUCCESS_STOP_POLICIES:
         raise ConfigError("runtime.success_policy 只允许 group / all / none")

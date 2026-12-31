@@ -25,7 +25,8 @@ from errors import (
 from logging_utils import account_prefix, redact_text
 from order import (
     build_passenger_strings, check_order, confirm, init_dc, list_passengers,
-    match_passengers, query_unfinished_ids, queue_count, submit_request, wait_order,
+    match_passengers, probe_order_wait_once, query_unfinished_ids, queue_count,
+    submit_request, wait_order,
 )
 from power_guard import keep_system_awake
 from query import (
@@ -33,7 +34,9 @@ from query import (
     query, resolve_query_url, ticket_row_key, train_type_key,
 )
 from session import RailSession
-from server_clock import ServerClock, format_china_time, sale_start_epoch
+from server_clock import (
+    ServerClock, format_china_time, record_last_clock_sync, sale_start_epoch,
+)
 from state import (
     OrderJournal, OrderRun, PHASE_CHECKED, PHASE_CONFIRM_SENT, PHASE_ORDERED,
     PHASE_PREPARING, PHASE_QUEUED, PHASE_RETRYABLE_FAILED, PHASE_SUBMITTED,
@@ -71,14 +74,39 @@ TURBO_BURST_PREWARM_LEAD = 4.0
 # 某车次确认占座被 12306 以「排队人数超过余票」等容量原因拒绝后，暂避一段时间，
 # 优先尝试用户勾选的其他候选车次；没有其他可用候选时仍会回退到原车次。
 REJECTED_TRAIN_COOLDOWN_SECONDS = 2.5
+REJECTED_TRAIN_COOLDOWN_MAX_SECONDS = 15.0
+REJECTED_TRAIN_STREAK_RESET_SECONDS = 45.0
 _TRAIN_CAPACITY_REJECT_HINTS = (
     "排队人数", "超过余票", "选择其他席别或车次", "余票不足", "无票", "售完", "售罄",
+)
+# 疑似限流/风控类拒绝：暂停本轮占座并走退避/慢速冷却。
+_ORDER_RISK_REJECT_HINTS = (
+    "请求过于频繁", "操作过于频繁", "访问过于频繁", "系统繁忙", "系统忙",
+    "网络繁忙", "服务繁忙", "请稍后再试", "请稍后重试", "安全验证", "验证码", "风控",
+)
+# 确定性业务失败：重试不会成功，直接停止本账号任务并给出原因。
+_ORDER_TERMINAL_REJECT_HINTS = (
+    "乘车人", "联系人", "票种", "学生票", "身份证", "实名", "核验", "证件",
+    "行程冲突", "已有订单", "未完成订单", "重复项", "不符合", "不匹配",
+    "账号异常", "账号受限", "账号被", "黑名单", "失信",
 )
 
 
 def _is_train_capacity_rejection(message: str) -> bool:
     text = str(message or "")
     return any(hint in text for hint in _TRAIN_CAPACITY_REJECT_HINTS)
+
+
+def _is_order_risk_rejection(message: str) -> bool:
+    text = str(message or "")
+    return any(hint in text for hint in _ORDER_RISK_REJECT_HINTS)
+
+
+def _is_order_terminal_rejection(message: str) -> bool:
+    text = str(message or "")
+    return any(hint in text for hint in _ORDER_TERMINAL_REJECT_HINTS)
+
+
 TURBO_BURST_CONNECTIONS = 4
 TURBO_BURST_STAGGER = 0.025
 TURBO_BURST_SESSION_GAP = 0.02
@@ -169,6 +197,7 @@ class AccountRunner(TelemetryMixin):
         self._risk_cooldown_until = 0.0
         self._challenge_cooldown_until = 0.0
         self._train_cooldowns: dict[str, float] = {}
+        self._train_reject_streaks: dict[str, tuple[int, float]] = {}
         self._turbo_round_index = 0
         self._boundary_burst_done = False
         self._burst_sessions = []
@@ -454,7 +483,11 @@ class AccountRunner(TelemetryMixin):
         return pick(tickets, self.target.trains, self.target.seats, **preferences)
 
     def _note_train_capacity_rejection(self, hit, outcome) -> bool:
-        """确认占座被拒（排队超余票等）时给该车次短暂冷却，下一轮优先换备选车次。"""
+        """确认占座被拒（排队超余票等）时冷却该车次并优先换备选车次。
+
+        同一车次连续被拒时冷却指数加长：2.5s → 5s → 10s → 上限 15s；
+        超过 45 秒没有再次被拒（或订单成功）后计数重置。
+        """
         if outcome is None or getattr(outcome, "kind", None) != OUTCOME_RETRYABLE:
             return False
         message = str(getattr(outcome, "message", "") or "")
@@ -465,20 +498,77 @@ class AccountRunner(TelemetryMixin):
             return False
         if code not in {str(c).strip().upper() for c in (self.target.trains or ())}:
             return False
-        self._train_cooldowns[code] = time.monotonic() + REJECTED_TRAIN_COOLDOWN_SECONDS
+        now = time.monotonic()
+        previous_count, last_at = self._train_reject_streaks.get(code, (0, 0.0))
+        if previous_count and now - last_at > REJECTED_TRAIN_STREAK_RESET_SECONDS:
+            previous_count = 0
+        streak = int(previous_count) + 1
+        cooldown = min(
+            REJECTED_TRAIN_COOLDOWN_MAX_SECONDS,
+            REJECTED_TRAIN_COOLDOWN_SECONDS * (2 ** (streak - 1)),
+        )
+        self._train_reject_streaks[code] = (streak, now)
+        self._train_cooldowns[code] = now + cooldown
         self._log(
             logging.INFO,
-            "车次 %s 占座被拒（%s）；暂避 %.1f 秒，优先尝试其他候选车次",
-            code, redact_text(message), REJECTED_TRAIN_COOLDOWN_SECONDS,
+            "车次 %s 占座被拒（%s）；连续第 %d 次，暂避 %.1f 秒，优先尝试其他候选车次",
+            code, redact_text(message), streak, cooldown,
         )
         try:
             self.timeline.mark(
                 "train_capacity_cooldown", level=logging.DEBUG,
-                train_code=code, cooldown_s=REJECTED_TRAIN_COOLDOWN_SECONDS,
+                train_code=code, cooldown_s=cooldown, streak=streak,
             )
         except Exception:
             pass
         return True
+
+    def _handle_order_retryable_rejection(self, hit, outcome, *, failures: int = 0):
+        """分类处理 OUTCOME_RETRYABLE 的下单失败，返回 (动作, 细节)。
+
+        - rotate  ：容量类拒绝 → 已在内部记录车次冷却，调用方按常规周期优先换候选；
+        - backoff ：疑似限流/风控 → 细节为本次退避秒数，同时记录慢速冷却；本轮不得再提交；
+        - terminal：确定性业务失败（乘车人/核验/行程冲突等）→ 调用方应停止本账号任务；
+        - retry   ：其他可重试失败（超时、订单预算、排队结束无单等）→ 常规周期继续。
+        """
+        if outcome is None or getattr(outcome, "kind", None) != OUTCOME_RETRYABLE:
+            return "retry", ""
+        if self._note_train_capacity_rejection(hit, outcome):
+            return "rotate", ""
+        message = str(getattr(outcome, "message", "") or "")
+        if _is_order_risk_rejection(message):
+            delay = self._backoff_delay(max(1, int(failures) + 1))
+            self._note_turbo_backoff(delay, challenge=False)
+            self._log(
+                logging.WARNING,
+                "下单请求疑似被限流/风控（%s）；暂停占座并退避 %.1f 秒",
+                redact_text(message), delay,
+            )
+            try:
+                self.timeline.mark(
+                    "order_risk_backoff", level=logging.WARNING,
+                    train_code=str((hit or {}).get("train_code") or ""),
+                    delay_s=round(float(delay), 3),
+                )
+            except Exception:
+                pass
+            return "backoff", delay
+        if _is_order_terminal_rejection(message):
+            self._log(
+                logging.ERROR,
+                "下单被确定性业务原因拒绝（%s）；停止本账号任务，避免无效重试",
+                redact_text(message),
+            )
+            try:
+                self.timeline.mark(
+                    "order_terminal_rejected", level=logging.ERROR,
+                    train_code=str((hit or {}).get("train_code") or ""),
+                    reason=redact_text(message)[:120],
+                )
+            except Exception:
+                pass
+            return "terminal", message
+        return "retry", ""
 
     # ---------------- 轮询 ----------------
 
@@ -557,7 +647,15 @@ class AccountRunner(TelemetryMixin):
             delay = None
             if self.gate.enabled and self.gate.status in ("won", "unknown"):
                 break
-            self._emit_status("查询中", "第 %d 次轮询" % attempt)
+            cooling_codes = sorted(self._active_train_cooldowns())
+            if cooling_codes:
+                self._emit_status(
+                    "查询中",
+                    "第 %d 次轮询；%s 冷却中，优先尝试其他候选车次"
+                    % (attempt, "、".join(cooling_codes)),
+                )
+            else:
+                self._emit_status("查询中", "第 %d 次轮询" % attempt)
             try:
                 hit = None
                 seat = None
@@ -915,53 +1013,77 @@ class AccountRunner(TelemetryMixin):
                         delay = self._poll_period()
                         periodic_delay = True
                     else:
-                        status = self.gate.status if self.gate.enabled else "disabled"
-                        if status in ("won", "unknown"):
-                            break
-                        if status == "committing" or self.gate.pending_recovery_count() > 0:
-                            self._log(logging.INFO, "另一账号正在确认或核对订单，本账号暂不提交")
+                        risk_hold = max(
+                            self._risk_cooldown_until, self._challenge_cooldown_until
+                        )
+                        if time.monotonic() < risk_hold:
+                            self._log(logging.INFO, "处于限流/风控冷却期，本轮不提交订单")
                             delay = self._poll_period()
                             periodic_delay = True
                         else:
-                            verdict, conflict_detail = self._claim_passenger_conflict(hit)
-                            if verdict == "blocked":
-                                self._emit_status("已停止", conflict_detail)
-                                self._log(logging.INFO, "%s", conflict_detail)
-                                return RunOutcome(
-                                    OUTCOME_STOPPED, message=conflict_detail,
-                                    **self._journey_fields(hit),
-                                )
-                            if verdict == "busy":
-                                self._log(logging.INFO, "%s", conflict_detail)
+                            status = self.gate.status if self.gate.enabled else "disabled"
+                            if status in ("won", "unknown"):
+                                break
+                            if status == "committing" or self.gate.pending_recovery_count() > 0:
+                                self._log(logging.INFO, "另一账号正在确认或核对订单，本账号暂不提交")
                                 delay = self._poll_period()
                                 periodic_delay = True
                             else:
-                                outcome = None
-                                try:
-                                    outcome = self._execute_order(sess, hit, seat, route=matched_route)
-                                finally:
-                                    self._settle_passenger_conflict(outcome)
-                                self._telemetry_order_outcome(outcome)
-                                self._note_train_capacity_rejection(hit, outcome)
-                                if outcome.kind == OUTCOME_RETRYABLE:
+                                verdict, conflict_detail = self._claim_passenger_conflict(hit)
+                                if verdict == "blocked":
+                                    self._emit_status("已停止", conflict_detail)
+                                    self._log(logging.INFO, "%s", conflict_detail)
+                                    return RunOutcome(
+                                        OUTCOME_STOPPED, message=conflict_detail,
+                                        **self._journey_fields(hit),
+                                    )
+                                if verdict == "busy":
+                                    self._log(logging.INFO, "%s", conflict_detail)
                                     delay = self._poll_period()
                                     periodic_delay = True
-                                elif outcome.kind == OUTCOME_ORDERED:
-                                    if self.gate.enabled:
-                                        self.stop_event.set()
-                                    return outcome
-                                elif outcome.kind == OUTCOME_VALIDATED:
-                                    if self.gate.enabled:
-                                        self.stop_event.set()
-                                    return outcome
-                                elif outcome.kind == OUTCOME_STOPPED:
-                                    return outcome
-                                elif outcome.kind == OUTCOME_AUTH:
-                                    return outcome
                                 else:
-                                    if self.gate.enabled:
-                                        self.stop_event.set()
-                                    return outcome
+                                    outcome = None
+                                    try:
+                                        outcome = self._execute_order(sess, hit, seat, route=matched_route)
+                                    finally:
+                                        self._settle_passenger_conflict(outcome)
+                                    self._telemetry_order_outcome(outcome)
+                                    action, detail = self._handle_order_retryable_rejection(
+                                        hit, outcome, failures=failures,
+                                    )
+                                    if outcome.kind == OUTCOME_RETRYABLE:
+                                        if action == "backoff":
+                                            failures += 1
+                                            delay = detail
+                                            periodic_delay = False
+                                        elif action == "terminal":
+                                            self._emit_status(
+                                                "已停止", "下单被拒绝：%s" % redact_text(outcome.message),
+                                            )
+                                            return RunOutcome(
+                                                OUTCOME_STOPPED, run_id=outcome.run_id,
+                                                message=outcome.message,
+                                                **self._journey_fields(hit),
+                                            )
+                                        else:
+                                            delay = self._poll_period()
+                                            periodic_delay = True
+                                    elif outcome.kind == OUTCOME_ORDERED:
+                                        if self.gate.enabled:
+                                            self.stop_event.set()
+                                        return outcome
+                                    elif outcome.kind == OUTCOME_VALIDATED:
+                                        if self.gate.enabled:
+                                            self.stop_event.set()
+                                        return outcome
+                                    elif outcome.kind == OUTCOME_STOPPED:
+                                        return outcome
+                                    elif outcome.kind == OUTCOME_AUTH:
+                                        return outcome
+                                    else:
+                                        if self.gate.enabled:
+                                            self.stop_event.set()
+                                        return outcome
             except AuthExpired as exc:
                 self._telemetry_note_error("auth_expired")
                 self._log(logging.ERROR, "登录态失效：%s；任务已停止，请重新登录", redact_text(exc))
@@ -1224,6 +1346,10 @@ class AccountRunner(TelemetryMixin):
                 total_records=int(info.get("total_records", 0) or 0),
                 errors=int(info.get("errors", 0) or 0),
                 attempts=attempts, method=method,
+            )
+            record_last_clock_sync(
+                offset=float(offset), uncertainty=unc, roundtrip=rtt_ms / 1000.0,
+                kind="precise", samples=samples, method=method,
             )
         except Exception as exc:
             self._log(logging.WARNING, "精确校时失败，沿用粗校时：%s", redact_text(exc))
@@ -1604,7 +1730,17 @@ class AccountRunner(TelemetryMixin):
                 finally:
                     self._settle_passenger_conflict(outcome)
                 self._telemetry_order_outcome(outcome)
-                self._note_train_capacity_rejection(info["hit"], outcome)
+                action, _detail = self._handle_order_retryable_rejection(
+                    info["hit"], outcome, failures=0,
+                )
+                if action == "terminal":
+                    self._emit_status(
+                        "已停止", "下单被拒绝：%s" % redact_text(outcome.message),
+                    )
+                    return {"outcome": RunOutcome(
+                        OUTCOME_STOPPED, run_id=outcome.run_id,
+                        message=outcome.message, **self._journey_fields(info["hit"]),
+                    )}
             finally:
                 self._close_probe_session(order_sess)
             if outcome is None or outcome.kind == OUTCOME_RETRYABLE:
@@ -1702,6 +1838,10 @@ class AccountRunner(TelemetryMixin):
                 self.timeline.mark(
                     "clock_sync_done", offset=float(offset), roundtrip=roundtrip,
                     uncertainty=uncertainty, samples=len(sample_list) or 1,
+                )
+                record_last_clock_sync(
+                    offset=float(offset), uncertainty=uncertainty, roundtrip=roundtrip,
+                    kind="coarse", samples=len(sample_list) or 1,
                 )
             except Exception as exc:
                 self._log(
@@ -2281,35 +2421,82 @@ class AccountRunner(TelemetryMixin):
             self._log(logging.INFO, "占座请求已受理，等待分配席位")
             self._emit_status("排队中", "等待系统分配席位")
             wait_started = time.monotonic()
+            wait_timeout = float(self.policy.order_wait_timeout)
+            wait_elapsed = None
+            oid = None
             try:
                 wait_interval = (
                     TURBO_WAIT_POLL_INTERVAL if self._turbo_sale_active() else 0.5
                 )
                 oid = wait_order(
-                    sess, extra["token"], timeout=self.policy.order_wait_timeout,
+                    sess, extra["token"], timeout=wait_timeout,
                     min_poll_interval=wait_interval,
                 )
             except QueueEndedWithoutOrder as exc:
+                wait_elapsed = time.monotonic() - wait_started
                 self._finish_retryable(run_id, "排队结束且未生成订单: %s" % redact_text(exc))
                 self.gate.release(self.account)
                 self._log(logging.WARNING, "排队结束但未生成订单，可继续下一轮：%s", redact_text(exc))
                 self.timeline.mark(
                     "order_wait_result", result="no_order",
-                    elapsed_ms=(time.monotonic() - wait_started) * 1000.0,
+                    elapsed_ms=wait_elapsed * 1000.0,
                 )
-                return RunOutcome(OUTCOME_RETRYABLE, run_id=run_id, message=str(exc))
+                return RunOutcome(
+                    OUTCOME_RETRYABLE, run_id=run_id, message=str(exc),
+                    wait_order_seconds=wait_elapsed, wait_timeout_seconds=wait_timeout,
+                )
             except OrderUncertain as exc:
-                self.gate.mark_unknown(self.account)
-                self._mark_unknown(run_id, "等待分配超时: %s" % redact_text(exc))
-                self._log(logging.WARNING, "等待分配超时，查询未完成订单核对结果")
+                wait_elapsed = time.monotonic() - wait_started
                 self.timeline.mark(
                     "order_wait_result", result="timeout",
-                    elapsed_ms=(time.monotonic() - wait_started) * 1000.0,
+                    elapsed_ms=wait_elapsed * 1000.0,
                 )
-                return self._reconcile_inline(
-                    sess, run_id, baseline, str(exc), route=effective_route, hit=hit
+                self._log(
+                    logging.WARNING,
+                    "等待分配超时（%.1f 秒），做一次有界确认（单次 queryOrderWaitTime）",
+                    wait_elapsed,
                 )
+                try:
+                    verdict, detail = probe_order_wait_once(sess)
+                except Exception as probe_exc:
+                    verdict, detail = "unknown", probe_exc.__class__.__name__
+                if verdict == "ordered":
+                    oid = str(detail)
+                    self._log(logging.INFO, "超时后的有界确认拿到订单号：%s", oid)
+                elif verdict == "no_order":
+                    self._finish_retryable(
+                        run_id,
+                        "等待分配超时后的有界确认：排队结束且未生成订单 %s" % (detail or ""),
+                    )
+                    self.gate.release(self.account)
+                    self._log(
+                        logging.WARNING,
+                        "超时后的有界确认显示排队结束且未生成订单（%s），释放闸门继续下一轮",
+                        detail or "服务端 waitTime=-1",
+                    )
+                    self.timeline.mark(
+                        "order_wait_result", result="no_order_after_timeout",
+                        elapsed_ms=(time.monotonic() - wait_started) * 1000.0,
+                    )
+                    return RunOutcome(
+                        OUTCOME_RETRYABLE, run_id=run_id,
+                        message="排队结束但未生成订单%s" % ("：" + detail if detail else ""),
+                        wait_order_seconds=wait_elapsed, wait_timeout_seconds=wait_timeout,
+                    )
+                else:
+                    self.gate.mark_unknown(self.account)
+                    self._mark_unknown(run_id, "等待分配超时: %s" % redact_text(exc))
+                    self._log(
+                        logging.WARNING,
+                        "等待分配超时且无法确认结果（有界确认=%s），查询未完成订单并保持待核对保护",
+                        detail or verdict,
+                    )
+                    return self._reconcile_inline(
+                        sess, run_id, baseline, str(exc), route=effective_route, hit=hit,
+                        wait_order_seconds=wait_elapsed, wait_timeout_seconds=wait_timeout,
+                    )
             except Exception as exc:
+                wait_elapsed = time.monotonic() - wait_started
                 self.gate.mark_unknown(self.account)
                 self._mark_unknown(run_id, "等待分配时异常: %s" % redact_text(exc))
                 self._log(
@@ -2318,12 +2505,14 @@ class AccountRunner(TelemetryMixin):
                 )
                 self.timeline.mark(
                     "order_wait_result", result="error", error=exc.__class__.__name__,
-                    elapsed_ms=(time.monotonic() - wait_started) * 1000.0,
+                    elapsed_ms=wait_elapsed * 1000.0,
                 )
                 return self._reconcile_inline(
-                    sess, run_id, baseline, str(exc), route=effective_route, hit=hit
+                    sess, run_id, baseline, str(exc), route=effective_route, hit=hit,
+                    wait_order_seconds=wait_elapsed, wait_timeout_seconds=wait_timeout,
                 )
 
+            wait_total = max(0.0, time.monotonic() - wait_started)
             ids = (str(oid),)
             self._record_ordered(run_id, list(ids), "")
             self._log(
@@ -2338,10 +2527,11 @@ class AccountRunner(TelemetryMixin):
             self._notify_order_success(list(ids), reconciled=False, route=effective_route)
             self.timeline.mark(
                 "order_wait_result", result="ordered",
-                elapsed_ms=(time.monotonic() - wait_started) * 1000.0,
+                elapsed_ms=wait_total * 1000.0,
             )
             return RunOutcome(
                 OUTCOME_ORDERED, order_ids=ids, run_id=run_id,
+                wait_order_seconds=wait_total, wait_timeout_seconds=wait_timeout,
                 **self._journey_fields(hit),
             )
         finally:
@@ -2363,6 +2553,8 @@ class AccountRunner(TelemetryMixin):
     def _reconcile_inline(
         self, sess, run_id: int, baseline: Optional[set[str]],
         reason: str, route: Optional[RouteOption] = None, hit: Optional[dict] = None,
+        wait_order_seconds: Optional[float] = None,
+        wait_timeout_seconds: Optional[float] = None,
     ) -> RunOutcome:
         self._emit_status("核对订单", "查询未完成订单，确认是否已生成订单")
         journey = self._journey_fields(hit)
@@ -2374,6 +2566,8 @@ class AccountRunner(TelemetryMixin):
             return RunOutcome(
                 OUTCOME_UNCERTAIN, run_id=run_id,
                 message="下单结果待核对（缺少未完成订单基线）",
+                wait_order_seconds=wait_order_seconds,
+                wait_timeout_seconds=wait_timeout_seconds,
                 **journey,
             )
         try:
@@ -2387,6 +2581,8 @@ class AccountRunner(TelemetryMixin):
             return RunOutcome(
                 OUTCOME_UNCERTAIN, run_id=run_id,
                 message="下单结果待核对（自动核对请求失败）",
+                wait_order_seconds=wait_order_seconds,
+                wait_timeout_seconds=wait_timeout_seconds,
                 **journey,
             )
         new_ids = sorted(current - set(baseline))
@@ -2397,6 +2593,8 @@ class AccountRunner(TelemetryMixin):
             return RunOutcome(
                 OUTCOME_ORDERED, order_ids=tuple(new_ids), run_id=run_id,
                 reconciled=True, message="从未完成订单核对到订单",
+                wait_order_seconds=wait_order_seconds,
+                wait_timeout_seconds=wait_timeout_seconds,
                 **journey,
             )
         self._log(
@@ -2407,6 +2605,8 @@ class AccountRunner(TelemetryMixin):
         return RunOutcome(
             OUTCOME_UNCERTAIN, run_id=run_id,
             message="下单结果仍不明确，请在12306核对后人工解除",
+            wait_order_seconds=wait_order_seconds,
+            wait_timeout_seconds=wait_timeout_seconds,
             **journey,
         )
 
@@ -2445,6 +2645,9 @@ class AccountRunner(TelemetryMixin):
     def _record_ordered(self, run_id: int, order_ids: list[str], reason: str) -> None:
         """订单事实已确认：先更新运行闸门，再尽力落库；落库失败也不退回重试。"""
         self.gate.mark_ordered(self.account)
+        streaks = getattr(self, "_train_reject_streaks", None)
+        if isinstance(streaks, dict):
+            streaks.clear()
         try:
             self.journal.update(
                 run_id, PHASE_ORDERED, order_id=order_ids[0], order_ids=tuple(order_ids),

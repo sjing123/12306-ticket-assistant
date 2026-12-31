@@ -23,6 +23,8 @@ from settings import read_station_aliases_config
 HERE = app_dir()
 CONFIG_FILE = os.path.join(HERE, "config.yaml")
 PREF_FILE = os.path.join(HERE, "cache", "ui_preferences.json")
+# 偏好结构版本：v2 = 极速开售默认关闭、开售冲刺窗口默认 30 秒。
+PREFS_VERSION = 2
 
 STATION_ALIAS_RULES = read_station_aliases_config(CONFIG_FILE)
 
@@ -56,6 +58,7 @@ SUCCESS_POLICY_CODES = {label: code for code, label in SUCCESS_POLICY_LABELS.ite
 
 def default_preferences() -> dict:
     return {
+        "prefs_version": PREFS_VERSION,
         "from_station": "北京南",
         "to_station": "上海虹桥",
         "train_date": (datetime.date.today() + datetime.timedelta(days=7)).strftime("%Y-%m-%d"),
@@ -82,11 +85,11 @@ def default_preferences() -> dict:
         "sale_time": "08:00",
         "presale_days": 15,
         "sale_lead_seconds": 20,
-        "sale_window_seconds": 180,
-        "turbo_sale": True,
+        "sale_window_seconds": 30,
+        "turbo_sale": False,
         # 开售前保活/预检：公开版默认关闭（由用户在界面勾选开启）；个人版沿用原有保活，默认开启。
         "presale_keepalive": not IS_PUBLIC,
-        "sale_interval": TURBO_SALE_DEFAULT_INTERVAL,
+        "sale_interval": STANDARD_SALE_MIN_INTERVAL,
         "account_targets": {},
     }
 
@@ -100,6 +103,12 @@ def load_ui_preferences(path: str = PREF_FILE) -> dict:
         return prefs
     if not isinstance(raw, dict):
         return prefs
+    raw_version = raw.get("prefs_version")
+    legacy = not (
+        isinstance(raw_version, int)
+        and not isinstance(raw_version, bool)
+        and raw_version >= PREFS_VERSION
+    )
     for key in ("from_station", "to_station", "trains", "exclude_trains"):
         if isinstance(raw.get(key), str):
             prefs[key] = raw[key].strip()
@@ -183,8 +192,8 @@ def load_ui_preferences(path: str = PREF_FILE) -> dict:
         value = raw.get(key)
         if isinstance(value, (int, float)) and not isinstance(value, bool) and minimum <= value <= maximum:
             prefs[key] = float(value)
-    # 极速开售（无限制模式）：旧版偏好没有 turbo_sale 键，首次升级时迁移为开启并使用新的默认间隔；
-    # 之后只要 turbo_sale 是布尔值，就按该模式校验并保留用户显式保存的 sale_interval。
+    # 极速开售（无限制模式）默认关闭：旧版偏好没有 turbo_sale 键时迁移为标准节奏并沿用标准下限；
+    # 只要 turbo_sale 是布尔值，就按该模式校验并保留用户显式保存的 sale_interval。
     if isinstance(raw.get("turbo_sale"), bool):
         prefs["turbo_sale"] = raw["turbo_sale"]
         sale_min = TURBO_SALE_MIN_INTERVAL if prefs["turbo_sale"] else STANDARD_SALE_MIN_INTERVAL
@@ -199,8 +208,15 @@ def load_ui_preferences(path: str = PREF_FILE) -> dict:
         ):
             prefs["sale_interval"] = float(sale_interval)
     else:
-        prefs["turbo_sale"] = True
-        prefs["sale_interval"] = TURBO_SALE_DEFAULT_INTERVAL
+        prefs["turbo_sale"] = False
+        prefs["sale_interval"] = STANDARD_SALE_MIN_INTERVAL
+        sale_interval = raw.get("sale_interval")
+        if (
+            isinstance(sale_interval, (int, float))
+            and not isinstance(sale_interval, bool)
+            and STANDARD_SALE_MIN_INTERVAL <= sale_interval <= 30.0
+        ):
+            prefs["sale_interval"] = float(sale_interval)
     if isinstance(raw.get("presale_keepalive"), bool):
         prefs["presale_keepalive"] = raw["presale_keepalive"]
     account_targets = raw.get("account_targets")
@@ -210,15 +226,24 @@ def load_ui_preferences(path: str = PREF_FILE) -> dict:
             for name, snapshot in account_targets.items()
             if isinstance(name, str) and name and isinstance(snapshot, dict)
         }
+    prefs["prefs_version"] = PREFS_VERSION
+    if legacy:
+        # 旧版偏好文件没有结构版本号：一次性迁移到新默认（极速关闭、冲刺 30 秒、标准间隔）。
+        # 旧版进程退出时可能把旧偏好重新写回（同样没有版本号），下次启动仍会按此迁移。
+        prefs["turbo_sale"] = False
+        prefs["sale_interval"] = STANDARD_SALE_MIN_INTERVAL
+        prefs["sale_window_seconds"] = 30.0
     return prefs
 
 
 def save_ui_preferences(data: dict, path: str = PREF_FILE) -> None:
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    payload = dict(data)
+    payload["prefs_version"] = PREFS_VERSION
     fd, temp_path = tempfile.mkstemp(prefix=".ui-prefs-", suffix=".tmp", dir=os.path.dirname(os.path.abspath(path)))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, ensure_ascii=False, indent=2)
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
         os.replace(temp_path, path)
     finally:
         if os.path.exists(temp_path):

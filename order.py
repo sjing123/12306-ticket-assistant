@@ -381,6 +381,39 @@ def wait_order(
     )
 
 
+def probe_order_wait_once(sess: RailSession) -> tuple[str, str]:
+    """等待分配超时后的有界单次确认（只发一次 queryOrderWaitTime）。
+
+    只有在服务端给出明确结论时才返回可改变状态的结果：
+    - ("ordered", order_id)：data.orderId 非空；
+    - ("no_order", message)：data.waitTime == -1（排队结束且明确未生成订单）；
+    - ("pending", detail)：其余情况（仍然排队/字段缺失），调用方必须保持待核对。
+    网络/限流/解析等异常向上抛出，由调用方按“不明确”处理。
+    """
+    params = {
+        "random": str(int(time.time() * 1000)),
+        "tourFlag": "dc",
+    }
+    resp = sess.get(WAIT_URL, params=params, priority="transaction")
+    body = read_json(resp, "queryOrderWaitTime")
+    data = body.get("data") or {}
+    if not isinstance(data, dict):
+        data = {}
+    order_id = data.get("orderId")
+    if order_id:
+        return "ordered", str(order_id)
+    try:
+        wait_time = int(data.get("waitTime"))
+    except (TypeError, ValueError):
+        wait_time = None
+    if wait_time == -1:
+        message = last_queue_message(sess)
+        return "no_order", message
+    if wait_time is None:
+        return "pending", "waitTime 缺失"
+    return "pending", "waitTime=%s" % wait_time
+
+
 def result_order(sess: RailSession, token: str, sequence_no: str) -> dict:
     resp = sess.post(
         RESULT_URL,

@@ -6,6 +6,7 @@ import tkinter as tk
 from tkinter import ttk
 
 from battle_report import build_battle_report
+from domain import OUTCOME_UNCERTAIN
 from error_guidance import suggest_next_step
 from ui_kit import (
     AMBER_DARK, AMBER_SOFT, BG, Card, DialogHeader, GREEN_DARK, GREEN_SOFT,
@@ -47,6 +48,16 @@ class ResultCardDialog(tk.Toplevel):
             self._footer, text="复制诊断摘要", style="Soft.TButton",
             command=self._copy_diagnostic,
         ).pack(side="left", padx=(6, 0))
+        self.order_review_button = None
+        if any(
+            getattr(outcome, "kind", "") == OUTCOME_UNCERTAIN
+            for _job, outcome in pairs
+        ):
+            self.order_review_button = ttk.Button(
+                self._footer, text="打开订单核对", style="Accent.TButton",
+                command=self._open_order_review,
+            )
+            self.order_review_button.pack(side="left", padx=(6, 0))
         ttk.Button(self._footer, text="关闭", command=self.destroy, style="Ghost.TButton").pack(side="right")
 
         self.action_buttons = {}
@@ -225,6 +236,13 @@ class ResultCardDialog(tk.Toplevel):
 
     def _open_waitlist(self):
         self.app.open_official_waitlist()
+
+    def _open_order_review(self):
+        try:
+            self.app.open_order_review()
+        except Exception:
+            return
+        self.destroy()
 
     def _copy_diagnostic(self):
         try:

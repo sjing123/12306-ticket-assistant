@@ -8,7 +8,7 @@ from errors import (
 )
 from order import (
     build_passenger_strings, confirm, extract_order_ids, init_dc, js_date,
-    match_passengers, wait_order,
+    match_passengers, probe_order_wait_once, wait_order,
 )
 from tests.helpers import make_response
 
@@ -192,6 +192,38 @@ class WaitOrderTest(unittest.TestCase):
         with patch("order.last_queue_message", return_value="无票"):
             with self.assertRaises(QueueEndedWithoutOrder):
                 wait_order(sess, timeout=5)
+
+    def test_probe_once_returns_order_id_as_ordered(self):
+        sess = FakeSession(get=[make_response(
+            json_body={"status": True, "data": {"orderId": "E777", "waitTime": 0}},
+        )])
+        self.assertEqual(probe_order_wait_once(sess), ("ordered", "E777"))
+        self.assertEqual(len(sess.calls), 1)
+
+    def test_probe_once_returns_no_order_only_on_minus_one(self):
+        sess = FakeSession(get=[make_response(
+            json_body={"status": True, "data": {"waitTime": -1}},
+        )])
+        with patch("order.last_queue_message", return_value="排队已结束"):
+            self.assertEqual(probe_order_wait_once(sess), ("no_order", "排队已结束"))
+        self.assertEqual(len(sess.calls), 1)
+
+    def test_probe_once_keeps_pending_on_other_wait_time(self):
+        sess = FakeSession(get=[make_response(
+            json_body={"status": True, "data": {"waitTime": 5}},
+        )])
+        verdict, detail = probe_order_wait_once(sess)
+        self.assertEqual(verdict, "pending")
+        self.assertIn("waitTime=5", detail)
+        self.assertEqual(len(sess.calls), 1)
+
+    def test_probe_once_keeps_pending_when_wait_time_missing(self):
+        sess = FakeSession(get=[make_response(
+            json_body={"status": True, "data": {}},
+        )])
+        verdict, detail = probe_order_wait_once(sess)
+        self.assertEqual(verdict, "pending")
+        self.assertIn("缺失", detail)
 
 
 if __name__ == "__main__":

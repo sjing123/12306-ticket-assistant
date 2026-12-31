@@ -42,6 +42,63 @@ class UiLayoutTest(unittest.TestCase):
         finally:
             root.destroy()
 
+    def test_sale_plan_preview_shows_mode_estimate_rotation_and_clock(self):
+        import app as app_module
+        from domain import TripTarget
+        from server_clock import clear_last_clock_sync, record_last_clock_sync
+
+        root = tk.Tk()
+        root.geometry("1000x720+0+0")
+        root.update()
+        root.sale_cfg = {
+            "sale_date": "2099-12-17", "sale_time": "12:15", "presale_days": 15,
+            "sale_lead_seconds": 20, "sale_window_seconds": 30,
+            "turbo_sale": False, "sale_interval": 3.0,
+        }
+        root._last_turbo_interval = None
+        root._last_experiment_tag = ""
+        root._save_preferences = lambda: None
+        target = TripTarget(
+            "北京南", "上海虹桥", "VNP", "AOH", "2099-12-18",
+            trains=("T3591", "T6291"), seats=("二等座",), passengers=("张三",), sale_time="12:15",
+        )
+        clear_last_clock_sync()
+        dialog = None
+        try:
+            dialog = app_module.SaleModeDialog(root, target)
+            dialog.update_idletasks()
+            text = dialog.plan_var.get()
+            self.assertIn("标准模式（极速开售默认关闭）", text)
+            self.assertIn("冲刺窗口内预计约 10 次查票", text)
+            self.assertIn("最近校时：暂无记录", text)
+            self.assertIn("候选车次轮换", text)
+            self.assertIn("暂避 2.5 秒", text)
+            self.assertNotIn("开售边界探测", text)
+
+            record_last_clock_sync(offset=-0.123, uncertainty=0.020, kind="precise")
+            dialog._update_plan()
+            text = dialog.plan_var.get()
+            self.assertIn("最近校时（极速精校时，以实测为准）", text)
+            self.assertIn("本机偏差 -123 ms", text)
+            self.assertIn("估算误差 ±20 ms", text)
+
+            dialog.turbo_var.set(True)
+            dialog._on_turbo_toggle()
+            dialog.update_idletasks()
+            text = dialog.plan_var.get()
+            self.assertIn("极速开售已手动开启", text)
+            self.assertIn("100 次常规查票", text)
+            self.assertIn("41 次开售边界探测", text)
+            self.assertIn("4 连接 × 25 ms 错峰", text)
+        finally:
+            clear_last_clock_sync()
+            if dialog is not None:
+                try:
+                    dialog.destroy()
+                except Exception:
+                    pass
+            root.destroy()
+
 
 class AppStartupOrderTest(unittest.TestCase):
     def test_dialog_exports_are_imported_before_main_guard(self):

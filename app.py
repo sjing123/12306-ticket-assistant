@@ -285,7 +285,7 @@ class App(UiBuildMixin, AccountMixin, PreviewMixin, tk.Tk):
             "presale_days": int(self.prefs["presale_days"]),
             "sale_lead_seconds": float(self.prefs["sale_lead_seconds"]),
             "sale_window_seconds": float(self.prefs["sale_window_seconds"]),
-            "turbo_sale": bool(self.prefs.get("turbo_sale", True)),
+            "turbo_sale": bool(self.prefs.get("turbo_sale", False)),
             "sale_interval": float(self.prefs["sale_interval"]),
         }
         self._sale_dialog: SaleModeDialog | None = None
@@ -929,7 +929,7 @@ class App(UiBuildMixin, AccountMixin, PreviewMixin, tk.Tk):
             "presale_days": int(self.sale_cfg["presale_days"]),
             "sale_lead_seconds": float(self.sale_cfg["sale_lead_seconds"]),
             "sale_window_seconds": float(self.sale_cfg["sale_window_seconds"]),
-            "turbo_sale": bool(self.sale_cfg.get("turbo_sale", True)),
+            "turbo_sale": bool(self.sale_cfg.get("turbo_sale", False)),
             "sale_interval": float(self.sale_cfg["sale_interval"]),
         }
         if include_bindings:
@@ -1163,9 +1163,9 @@ class App(UiBuildMixin, AccountMixin, PreviewMixin, tk.Tk):
             "sale_time": sale_time,
             "presale_days": presale_days,
             "sale_lead_seconds": float(snapshot.get("sale_lead_seconds", self.sale_cfg.get("sale_lead_seconds", 20)) or 20),
-            "sale_window_seconds": float(snapshot.get("sale_window_seconds", self.sale_cfg.get("sale_window_seconds", 180)) or 180),
-            "turbo_sale": bool(snapshot.get("turbo_sale", self.sale_cfg.get("turbo_sale", True))),
-            "sale_interval": float(snapshot.get("sale_interval", self.sale_cfg.get("sale_interval", 0.15)) or 0.15),
+            "sale_window_seconds": float(snapshot.get("sale_window_seconds", self.sale_cfg.get("sale_window_seconds", 30)) or 30),
+            "turbo_sale": bool(snapshot.get("turbo_sale", self.sale_cfg.get("turbo_sale", False))),
+            "sale_interval": float(snapshot.get("sale_interval", self.sale_cfg.get("sale_interval", STANDARD_SALE_MIN_INTERVAL)) or STANDARD_SALE_MIN_INTERVAL),
         })
         self._update_dock_summary()
         return missing
@@ -1637,7 +1637,7 @@ class App(UiBuildMixin, AccountMixin, PreviewMixin, tk.Tk):
                 "sale_interval": float(self.sale_cfg["sale_interval"]),
                 "sale_lead_seconds": float(self.sale_cfg["sale_lead_seconds"]),
                 "sale_window_seconds": float(self.sale_cfg["sale_window_seconds"]),
-                "turbo_sale": bool(self.sale_cfg.get("turbo_sale", True)),
+                "turbo_sale": bool(self.sale_cfg.get("turbo_sale", False)),
             }
         policy = replace(
             RuntimePolicy(), poll_interval=interval,
@@ -1983,12 +1983,12 @@ class App(UiBuildMixin, AccountMixin, PreviewMixin, tk.Tk):
             elif remaining > -window:
                 if observe_only:
                     text = "%s：已开售 %s，正在只读观测（不下单）" % (
-                        "极速观测中" if self.sale_cfg.get("turbo_sale", True) else "只读观测中",
+                        "极速观测中" if self.sale_cfg.get("turbo_sale", False) else "只读观测中",
                         _format_wait(-remaining),
                     )
                 else:
                     text = "%s：已开售 %s，正在自动抢票" % (
-                        "极速开售冲刺中" if self.sale_cfg.get("turbo_sale", True) else "开售冲刺中",
+                        "极速开售冲刺中" if self.sale_cfg.get("turbo_sale", False) else "开售冲刺中",
                         _format_wait(-remaining),
                     )
             else:

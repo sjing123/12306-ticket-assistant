@@ -61,6 +61,16 @@ def _fmt_ms(value) -> str:
     return "%dms" % int(round(number))
 
 
+def _fmt_seconds(value) -> str:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return "未知"
+    if number >= 10.0:
+        return "%.1f 秒" % number
+    return "%.2f 秒" % number
+
+
 def http_health(record: dict | None) -> dict:
     """从遥测 record 提取 HTTP/接口健康度（所有字段均可能缺失）。"""
     record = record or {}
@@ -285,6 +295,22 @@ def _single_diagnosis(job, outcome, stop_requested=False) -> dict:
             lines.append(str(outcome.message))
     if stop_requested and can_retry:
         lines.append("本轮是你手动停止的；若开售时间不长，退票/未支付回流仍可能出现，可点「继续蹲守」。")
+    wait_seconds = getattr(outcome, "wait_order_seconds", None)
+    if wait_seconds is not None:
+        wait_text = "等待分配：耗时 %s" % _fmt_seconds(wait_seconds)
+        wait_limit = getattr(outcome, "wait_timeout_seconds", None)
+        if wait_limit is not None:
+            wait_text += "（超时阈值 %g 秒）" % float(wait_limit)
+        if (
+            kind == OUTCOME_UNCERTAIN
+            and wait_limit is not None
+            and float(wait_seconds) >= float(wait_limit) - 0.05
+        ):
+            wait_text += (
+                "；已到阈值，可考虑把 order_wait_timeout 调低（如 45–60 秒）"
+                "以更快切换候选车次，但可能更早放弃本可分配的席位"
+            )
+        lines.append(wait_text + "。")
     if record:
         lines.extend(funnel_lines(job, outcome, record))
         lines.extend(health_lines(record))

@@ -326,3 +326,42 @@ class ServerClock:
         self.precise_info["errors"] = total_errors
         self.precise_info["attempts"] = attempts
         return self.offset
+
+
+# 最近一次成功校时结果（进程内共享，仅供开售计划预览与诊断展示，不做业务决策）。
+_LAST_SYNC_LOCK = threading.Lock()
+_LAST_SYNC: dict = {}
+
+
+def record_last_clock_sync(
+    *, offset: float, uncertainty: float, roundtrip: float = 0.0,
+    kind: str = "coarse", samples: int = 0, method: str = "",
+) -> None:
+    """记录最近一次成功校时的偏差与估算误差（进程内，覆盖旧值）。"""
+    try:
+        entry = {
+            "offset": float(offset),
+            "uncertainty": float(uncertainty),
+            "roundtrip": float(roundtrip or 0.0),
+            "kind": str(kind or "coarse"),
+            "samples": int(samples or 0),
+            "method": str(method or ""),
+            "synced_at": time.time(),
+        }
+    except (TypeError, ValueError):
+        return
+    with _LAST_SYNC_LOCK:
+        _LAST_SYNC.clear()
+        _LAST_SYNC.update(entry)
+
+
+def get_last_clock_sync():
+    """返回最近一次校时记录副本；没有记录时返回 None。"""
+    with _LAST_SYNC_LOCK:
+        return dict(_LAST_SYNC) if _LAST_SYNC else None
+
+
+def clear_last_clock_sync() -> None:
+    """清空最近校时记录（测试/重置用）。"""
+    with _LAST_SYNC_LOCK:
+        _LAST_SYNC.clear()

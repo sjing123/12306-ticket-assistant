@@ -23,6 +23,10 @@ from domain import (
     MODE_OBSERVE, MODE_SALE, STANDARD_SALE_MIN_INTERVAL, TRAIN_TYPE_LABELS,
     TURBO_SALE_DEFAULT_INTERVAL, TURBO_SALE_MIN_INTERVAL, TripTarget,
 )
+from engine import (
+    REJECTED_TRAIN_COOLDOWN_SECONDS, TURBO_BURST_AFTER, TURBO_BURST_BEFORE,
+    TURBO_BURST_CONNECTIONS, TURBO_BURST_STAGGER,
+)
 from errors import AccountBindingError, ConfigError
 from login_qr import (
     QrLogin, STATE_EXPIRED, STATE_OK, STATE_SCANNED, save_logged_in_account,
@@ -31,7 +35,9 @@ from logging_utils import redact_text
 from notify import send_all_sync
 from profile_config import IS_PUBLIC
 from query import train_type_key
-from server_clock import estimate_sale_date, format_china_time, parse_china_datetime
+from server_clock import (
+    estimate_sale_date, format_china_time, get_last_clock_sync, parse_china_datetime,
+)
 from settings import parse_notify, save_notify_config
 from ui_kit import (
     AMBER_SOFT, BG, BORDER, Card, DialogHeader, GREEN_DARK, GREEN_SOFT, MUTED,
@@ -175,7 +181,7 @@ class SaleModeDialog(tk.Toplevel):
         self.sale_date_var = tk.StringVar(value=default_sale_date.strftime("%Y-%m-%d"))
         self.lead_var = tk.StringVar(value="%g" % float(cfg["sale_lead_seconds"]))
         self.window_var = tk.StringVar(value="%g" % float(cfg["sale_window_seconds"]))
-        self.turbo_var = tk.BooleanVar(value=bool(cfg.get("turbo_sale", True)))
+        self.turbo_var = tk.BooleanVar(value=bool(cfg.get("turbo_sale", False)))
         self.interval_var = tk.StringVar(value="%g" % float(cfg["sale_interval"]))
         # 只读观测（dry-run）：每次打开弹窗默认关闭，避免原本要买票时误用观测。
         self.observe_var = tk.BooleanVar(value=False)
@@ -567,7 +573,7 @@ class SaleModeDialog(tk.Toplevel):
         if not getattr(self, "observe_available", False):
             self.observe_var.set(False)
             return
-        # 观测默认用 60 秒冲刺（+30 秒自动停止），避免默认 180 秒长跑触发 HTML 风控页。
+        # 观测默认沿用当前冲刺时长（新默认 30 秒）；若仍是旧默认 180 秒则降到 60 秒，避免长跑触发 HTML 风控页。
         if self.observe_var.get():
             try:
                 if abs(float(self.window_var.get()) - 180.0) < 1e-9:
@@ -643,10 +649,53 @@ class SaleModeDialog(tk.Toplevel):
         if short_lead:
             plan += "\n" + short_lead
         turbo = bool(self.turbo_var.get()) if hasattr(self, "turbo_var") else False
+        regular_queries = max(1, int(window / interval)) if interval > 0 else 0
+        boundary_probes = (
+            int(round((TURBO_BURST_BEFORE + TURBO_BURST_AFTER) / TURBO_BURST_STAGGER)) + 1
+        )
         if turbo:
-            plan += "\n极速开售：仅开售窗口取消 3 秒/2.4 秒下限，交易默认 0.05 秒；限流自动退避并冷却。"
+            plan += (
+                "\n节奏模式：极速开售已手动开启；冲刺窗口内预计约 %d 次常规查票 + %d 次开售边界探测"
+                "（%d 连接 × %.0f ms 错峰）；仅开售窗口取消 3 秒/2.4 秒下限，交易默认 0.05 秒；"
+                "限流自动退避并冷却。"
+                % (
+                    regular_queries, boundary_probes,
+                    TURBO_BURST_CONNECTIONS, TURBO_BURST_STAGGER * 1000.0,
+                )
+            )
         else:
-            plan += "\n标准节奏：保持原有保守下限；限流自动退避。"
+            plan += (
+                "\n节奏模式：标准模式（极速开售默认关闭）；冲刺窗口内预计约 %d 次查票，"
+                "保持原有保守下限；限流自动退避。"
+                % regular_queries
+            )
+        try:
+            last_sync = get_last_clock_sync()
+        except Exception:
+            last_sync = None
+        if last_sync:
+            try:
+                offset_ms = float(last_sync.get("offset", 0.0)) * 1000.0
+                unc_ms = float(last_sync.get("uncertainty", 0.0)) * 1000.0
+                kind_label = "极速精校时" if last_sync.get("kind") == "precise" else "粗校时"
+                plan += (
+                    "\n最近校时（%s，以实测为准）：本机偏差 %+.0f ms，估算误差 ±%.0f ms。"
+                    % (kind_label, offset_ms, unc_ms)
+                )
+            except (TypeError, ValueError):
+                pass
+        else:
+            plan += "\n最近校时：暂无记录（开售预热时会自动粗校时；极速开售再用 4 连接精校时）。"
+        try:
+            priority_trains = tuple(getattr(self.target, "trains", ()) or ())
+        except Exception:
+            priority_trains = ()
+        if len(priority_trains) > 1:
+            plan += (
+                "\n候选车次轮换：占座被容量原因拒绝的车次暂避 %.1f 秒，下一轮优先尝试下一个候选；"
+                "其他候选都不可用时回退原车次。"
+                % REJECTED_TRAIN_COOLDOWN_SECONDS
+            )
         observe_only = bool(
             getattr(self, "observe_available", False) and hasattr(self, "observe_var") and self.observe_var.get()
         )

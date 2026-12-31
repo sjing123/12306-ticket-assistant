@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """极速开售（无限制模式）离线回归：配置、偏好迁移、会话节奏、冷却与下单间隔。"""
+import json
 import os
 import tempfile
 import time
@@ -82,10 +83,11 @@ class RecordingStopEvent:
 
 
 class TurboSettingsTest(unittest.TestCase):
-    def test_cli_runtime_defaults_to_turbo_sale(self):
+    def test_cli_runtime_defaults_to_standard_sale(self):
         policy, _notify = parse_runtime({})
-        self.assertTrue(policy.turbo_sale)
-        self.assertEqual(policy.sale_interval, TURBO_SALE_DEFAULT_INTERVAL)
+        self.assertFalse(policy.turbo_sale)
+        self.assertEqual(policy.sale_interval, STANDARD_SALE_MIN_INTERVAL)
+        self.assertEqual(policy.sale_window_seconds, 30.0)
         self.assertEqual(policy.turbo_transaction_gap, TURBO_SALE_DEFAULT_TRANSACTION_GAP)
         self.assertEqual(policy.turbo_transaction_gap, 0.05)
         self.assertEqual(policy.transaction_gap, 0.3)
@@ -93,12 +95,13 @@ class TurboSettingsTest(unittest.TestCase):
 
     def test_turbo_interval_and_transaction_gap_bounds(self):
         policy, _ = parse_runtime({
+            "turbo_sale": True,
             "sale_interval": TURBO_SALE_MIN_INTERVAL,
             "turbo_transaction_gap": 0.03,
         })
         self.assertEqual(policy.sale_interval, 0.1)
         self.assertEqual(policy.turbo_transaction_gap, 0.03)
-        policy, _ = parse_runtime({"sale_interval": 1.25})
+        policy, _ = parse_runtime({"turbo_sale": True, "sale_interval": 1.25})
         self.assertEqual(policy.sale_interval, 1.25)
         for bad in (0.09, 0, -1, 30.01, True, "0.3"):
             with self.assertRaises(ConfigError):
@@ -124,6 +127,7 @@ class TurboSettingsTest(unittest.TestCase):
         policy = RuntimePolicy()
         self.assertFalse(policy.turbo_sale)
         self.assertEqual(policy.sale_interval, 3.0)
+        self.assertEqual(policy.sale_window_seconds, 30.0)
         self.assertEqual(policy.transaction_gap, 0.3)
 
 
@@ -163,19 +167,42 @@ class TurboPreferencesTest(unittest.TestCase):
             save_ui_preferences(data, path)
             return load_ui_preferences(path)
 
-    def test_defaults_enable_turbo_sale_with_fast_default_interval(self):
+    def test_defaults_disable_turbo_sale_with_standard_interval_and_30s_window(self):
         prefs = default_preferences()
-        self.assertTrue(prefs["turbo_sale"])
-        self.assertEqual(prefs["sale_interval"], TURBO_SALE_DEFAULT_INTERVAL)
+        self.assertFalse(prefs["turbo_sale"])
+        self.assertEqual(prefs["sale_interval"], STANDARD_SALE_MIN_INTERVAL)
+        self.assertEqual(prefs["sale_window_seconds"], 30)
 
-    def test_legacy_preferences_migrate_to_turbo_default(self):
+    def test_legacy_preferences_migrate_to_standard_default(self):
         prefs = self._load({
             "sale_interval": 3.0, "sale_lead_seconds": 20,
-            "sale_window_seconds": 180, "sale_time": "12:45",
+            "sale_time": "12:45",
         })
-        self.assertTrue(prefs["turbo_sale"])
-        self.assertEqual(prefs["sale_interval"], TURBO_SALE_DEFAULT_INTERVAL)
+        self.assertFalse(prefs["turbo_sale"])
+        self.assertEqual(prefs["sale_interval"], STANDARD_SALE_MIN_INTERVAL)
+        self.assertEqual(prefs["sale_window_seconds"], 30.0)
         self.assertEqual(prefs["sale_time"], "12:45")
+
+    def test_unversioned_old_prefs_file_migrates_turbo_off_30s_window_and_standard_interval(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "ui_preferences.json")
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump({
+                    "turbo_sale": True, "sale_interval": 0.15,
+                    "sale_window_seconds": 180, "sale_time": "12:45",
+                }, fh)
+            prefs = load_ui_preferences(path)
+        self.assertFalse(prefs["turbo_sale"])
+        self.assertEqual(prefs["sale_interval"], STANDARD_SALE_MIN_INTERVAL)
+        self.assertEqual(prefs["sale_window_seconds"], 30.0)
+        self.assertEqual(prefs["sale_time"], "12:45")
+        self.assertEqual(prefs["prefs_version"], 2)
+
+    def test_versioned_prefs_roundtrip_keeps_explicit_turbo_choice(self):
+        prefs = self._load({"turbo_sale": True, "sale_interval": 0.2, "sale_window_seconds": 90})
+        self.assertTrue(prefs["turbo_sale"])
+        self.assertEqual(prefs["sale_interval"], 0.2)
+        self.assertEqual(prefs["sale_window_seconds"], 90.0)
 
     def test_explicit_turbo_choice_is_respected_and_validated(self):
         prefs = self._load({"turbo_sale": False, "sale_interval": 3.5})
@@ -507,7 +534,9 @@ class TurboRiskBackoffTest(TurboSaleBase):
         self.assertEqual(outcome.kind, OUTCOME_EXHAUSTED)
         self.assertEqual(query_mock.call_count, 3)
         self.assertGreaterEqual(event.waits[0], 4.0)
-        self.assertAlmostEqual(event.waits[1], TURBO_RISK_MIN_PERIOD, places=2)
+        # _schedule_wait 会用目标周期减去本轮已经花掉的真实耗时；并行跑全量时每轮
+        # 可能耗时几十毫秒，等待值会略小于 1.0，用 0.15s 容差断言“接近 1 秒”。
+        self.assertAlmostEqual(event.waits[1], TURBO_RISK_MIN_PERIOD, delta=0.15)
         self.assertGreater(runner._risk_cooldown_until, time.monotonic())
 
 

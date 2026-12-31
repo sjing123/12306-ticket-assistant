@@ -9,7 +9,8 @@ from unittest.mock import MagicMock, patch
 
 from battle_report import build_battle_report, suggest_relaxations
 from domain import (
-    MODE_SALE, MODE_WATCH, OUTCOME_ORDERED, OUTCOME_STOPPED, RunnerJob, RunOutcome, TripTarget,
+    MODE_SALE, MODE_WATCH, OUTCOME_ORDERED, OUTCOME_STOPPED, OUTCOME_UNCERTAIN,
+    RunnerJob, RunOutcome, TripTarget,
 )
 
 
@@ -106,6 +107,17 @@ class T3647ReportTest(unittest.TestCase):
         self.assertTrue(summary["can_retry"])
         self.assertEqual(len(summary["buttons"]), 3)
 
+    def test_uncertain_report_shows_wait_duration_and_timeout_threshold(self):
+        outcome = RunOutcome(
+            OUTCOME_UNCERTAIN, run_id=7, message="下单结果仍不明确，请在12306核对后人工解除",
+            wait_order_seconds=120.0, wait_timeout_seconds=120.0,
+        )
+        summary = build_battle_report([(self.job, outcome)])
+        text = "\n".join(summary["lines"])
+        self.assertIn("等待分配：耗时 120.0 秒（超时阈值 120 秒）", text)
+        self.assertIn("order_wait_timeout", text)
+        self.assertIn("45–60 秒", text)
+
 
 class RelaxSuggestionTest(unittest.TestCase):
     def test_suggestions_prioritize_removed_reasons(self):
@@ -163,6 +175,31 @@ class ResultCardDialogTest(unittest.TestCase):
             dialog.action_buttons["continue_watch"].invoke()
             self.assertIn(("open_official_waitlist",), calls)
             self.assertIn(("continue_watch", 10), calls)
+        finally:
+            try:
+                dialog.destroy()
+            except Exception:
+                pass
+            root.destroy()
+
+    def test_uncertain_dialog_has_open_order_review_button(self):
+        try:
+            root = tk.Tk()
+        except Exception:
+            self.skipTest("Tk display not available")
+        root.withdraw()
+        job = RunnerJob("账号A", "cookie", make_target(), MODE_SALE)
+        outcome = RunOutcome(OUTCOME_UNCERTAIN, run_id=7, message="下单结果仍不明确")
+        calls = []
+        root.open_order_review = lambda: calls.append(("open_order_review",))
+        from result_card_dialog import ResultCardDialog
+        dialog = ResultCardDialog(root, [(job, outcome)])
+        try:
+            dialog.update_idletasks()
+            self.assertIsNotNone(dialog.order_review_button)
+            self.assertEqual(dialog.order_review_button.cget("text"), "打开订单核对")
+            dialog.order_review_button.invoke()
+            self.assertIn(("open_order_review",), calls)
         finally:
             try:
                 dialog.destroy()

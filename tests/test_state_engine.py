@@ -158,6 +158,7 @@ class OrderStateMachineTest(unittest.TestCase):
             "queue_count": MagicMock(return_value={"countT": "0"}),
             "confirm": MagicMock(return_value=True),
             "wait_order": MagicMock(return_value="E900"),
+            "probe_order_wait_once": MagicMock(return_value=("pending", "waitTime=5")),
         }
         values.update(overrides)
         return values
@@ -235,6 +236,54 @@ class OrderStateMachineTest(unittest.TestCase):
         self.assertIsNone(self.journal.latest_unresolved_for_account("测试账号"))
         self.assertEqual(self.journal.get(outcome.run_id).phase, PHASE_RETRYABLE_FAILED)
         patches["wait_order"].assert_not_called()
+
+    def test_wait_timeout_probe_no_order_releases_gate_and_is_retryable(self):
+        patches = self._patches(
+            wait_order=MagicMock(side_effect=OrderUncertain("timeout")),
+            probe_order_wait_once=MagicMock(return_value=("no_order", "排队结束")),
+        )
+        gate = CommitGate(True)
+        runner = make_runner(self.journal, gate=gate)
+        outcome = self._call(runner, patches)
+        self.assertEqual(outcome.kind, OUTCOME_RETRYABLE)
+        self.assertIn("排队结束但未生成订单", outcome.message)
+        self.assertEqual(gate.status, "open")
+        self.assertEqual(self.journal.get(outcome.run_id).phase, PHASE_RETRYABLE_FAILED)
+        self.assertIsNotNone(outcome.wait_order_seconds)
+        self.assertEqual(outcome.wait_timeout_seconds, 1.0)
+        self.assertEqual(patches["probe_order_wait_once"].call_count, 1)
+        self.assertEqual(patches["confirm"].call_count, 1)
+
+    def test_wait_timeout_probe_order_id_marks_ordered_without_unfinished_recheck(self):
+        patches = self._patches(
+            wait_order=MagicMock(side_effect=OrderUncertain("timeout")),
+            probe_order_wait_once=MagicMock(return_value=("ordered", "E901")),
+        )
+        gate = CommitGate(True)
+        runner = make_runner(self.journal, gate=gate)
+        outcome = self._call(runner, patches)
+        self.assertEqual(outcome.kind, OUTCOME_ORDERED)
+        self.assertEqual(outcome.order_ids, ("E901",))
+        self.assertEqual(gate.status, "won")
+        self.assertEqual(patches["query_unfinished_ids"].call_count, 1)
+        self.assertEqual(patches["probe_order_wait_once"].call_count, 1)
+        self.assertIsNotNone(outcome.wait_order_seconds)
+        self.assertEqual(self.journal.get(outcome.run_id).phase, PHASE_ORDERED)
+
+    def test_wait_timeout_probe_pending_keeps_unknown_and_records_wait_fields(self):
+        patches = self._patches(
+            query_unfinished_ids=MagicMock(side_effect=[{"OLD"}, {"OLD"}]),
+            wait_order=MagicMock(side_effect=OrderUncertain("timeout")),
+            probe_order_wait_once=MagicMock(return_value=("pending", "waitTime=5")),
+        )
+        gate = CommitGate(True)
+        runner = make_runner(self.journal, gate=gate)
+        outcome = self._call(runner, patches)
+        self.assertEqual(outcome.kind, OUTCOME_UNCERTAIN)
+        self.assertEqual(gate.status, "unknown")
+        self.assertEqual(patches["probe_order_wait_once"].call_count, 1)
+        self.assertIsNotNone(outcome.wait_order_seconds)
+        self.assertEqual(outcome.wait_timeout_seconds, 1.0)
 
     def test_user_stop_before_confirm_never_calls_confirm(self):
         stop = threading.Event()

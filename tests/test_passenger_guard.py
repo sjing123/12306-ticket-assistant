@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import datetime
 import threading
+import time
 import unittest
 from dataclasses import replace
 from unittest.mock import MagicMock, patch
 
 from domain import (
-    MODE_BUY, MODE_OBSERVE, MODE_SALE, MODE_WATCH, OUTCOME_ORDERED, OUTCOME_RETRYABLE,
-    OUTCOME_STOPPED, OUTCOME_UNCERTAIN, RunOutcome, RunnerJob, RuntimePolicy, TripTarget,
+    MODE_BUY, MODE_OBSERVE, MODE_SALE, MODE_WATCH, OUTCOME_EXHAUSTED, OUTCOME_ORDERED,
+    OUTCOME_RETRYABLE, OUTCOME_STOPPED, OUTCOME_UNCERTAIN, RunOutcome, RunnerJob,
+    RuntimePolicy, TripTarget,
 )
 from engine import AccountRunner, CommitGate, CriticalTracker, TaskCoordinator
 from passenger_guard import (
@@ -342,6 +344,100 @@ class EngineGuardWiringTest(unittest.TestCase):
         ):
             runner._poll_loop(object())
         self.assertEqual(attempted, [("T3591", "二等座"), ("T6291", "二等座")])
+
+    def test_train_capacity_cooldown_escalates_and_resets(self):
+        runner = self._runner("账号A", make_target(trains=("T3647",)), PassengerConflictGuard())
+        hit = make_hit("T3647")
+        rejected = RunOutcome(
+            OUTCOME_RETRYABLE,
+            message="排队人数现已超过余票数，请选择其他席别或车次",
+        )
+        with patch("engine.time.monotonic", return_value=1000.0):
+            for expected in (1002.5, 1005.0, 1010.0, 1015.0):
+                self.assertTrue(runner._note_train_capacity_rejection(hit, rejected))
+                self.assertAlmostEqual(runner._train_cooldowns["T3647"], expected)
+        with patch("engine.time.monotonic", return_value=1070.0):
+            self.assertTrue(runner._note_train_capacity_rejection(hit, rejected))
+            self.assertAlmostEqual(runner._train_cooldowns["T3647"], 1072.5)
+
+    def test_order_rejection_classes_choose_backoff_terminal_or_retry(self):
+        runner = self._runner("账号A", make_target(), PassengerConflictGuard())
+        hit = make_hit("T3647")
+        action, detail = runner._handle_order_retryable_rejection(
+            hit, RunOutcome(OUTCOME_RETRYABLE, message="操作过于频繁，请稍后再试"), failures=0,
+        )
+        self.assertEqual(action, "backoff")
+        self.assertGreater(detail, 0)
+        action, detail = runner._handle_order_retryable_rejection(
+            hit,
+            RunOutcome(OUTCOME_RETRYABLE, message="所选乘车人与账号联系人不匹配，缺少 1 项"),
+            failures=0,
+        )
+        self.assertEqual(action, "terminal")
+        self.assertIn("乘车人", detail)
+        action, detail = runner._handle_order_retryable_rejection(
+            hit, RunOutcome(OUTCOME_RETRYABLE, message="下单链路超过时间预算（提交订单前）"),
+            failures=0,
+        )
+        self.assertEqual(action, "retry")
+        self.assertEqual(detail, "")
+
+    def test_poll_loop_stops_on_terminal_business_rejection(self):
+        runner = self._runner("账号A", make_target(), PassengerConflictGuard(), max_retry=3)
+        runner._execute_order = MagicMock(return_value=RunOutcome(
+            OUTCOME_RETRYABLE, run_id=3,
+            message="所选乘车人与账号联系人不匹配，缺少 1 项",
+        ))
+        outcome = self._poll(runner, make_hit("T3647"))
+        self.assertEqual(outcome.kind, OUTCOME_STOPPED)
+        self.assertEqual(outcome.run_id, 3)
+        self.assertIn("乘车人", outcome.message)
+        self.assertEqual(runner._execute_order.call_count, 1)
+
+    def test_poll_loop_turbo_risk_rejection_backs_off_and_skips_further_submit(self):
+        job = RunnerJob("账号A", "cookie", replace(make_target(), max_retry=3), MODE_SALE)
+        runner = AccountRunner(
+            job,
+            RuntimePolicy(
+                poll_interval=0.001, jitter=0.0, hit_notice_interval=30,
+                turbo_sale=True, sale_interval=0.3,
+            ),
+            MagicMock(), MagicMock(), CommitGate(True), CriticalTracker(), threading.Event(),
+            session_factory=lambda cookie: object(),
+            conflict_guard=PassengerConflictGuard(),
+            telemetry=False,
+        )
+        runner._execute_order = MagicMock(return_value=RunOutcome(
+            OUTCOME_RETRYABLE, run_id=4, message="操作过于频繁，请稍后再试",
+        ))
+        outcome = self._poll(runner, make_hit("T3647"))
+        self.assertEqual(outcome.kind, OUTCOME_EXHAUSTED)
+        self.assertEqual(runner._execute_order.call_count, 1)
+        self.assertGreater(runner._risk_cooldown_until, time.monotonic())
+
+    def test_poll_loop_status_mentions_cooling_train_and_priority_switch(self):
+        statuses = []
+        target = make_target(trains=("T3591", "T6291"), seats=("二等座",))
+        runner = self._runner("账号A", target, PassengerConflictGuard(), max_retry=2)
+        runner.on_status = lambda job, state, detail: statuses.append((state, detail))
+        runner._execute_order = MagicMock(return_value=RunOutcome(
+            OUTCOME_RETRYABLE,
+            message="确认占座未成立: 排队人数现已超过余票数，请选择其他席别或车次。",
+        ))
+        hits = []
+        for code in ("T3591", "T6291"):
+            hit = make_hit(code)
+            hit["secret_str"] = "secret-" + code
+            hits.append(hit)
+        with patch.multiple(
+            "engine",
+            discover_query_path=MagicMock(return_value="https://example.invalid/query"),
+            query=MagicMock(return_value=(hits, "")),
+        ):
+            runner._poll_loop(object())
+        self.assertTrue(any(
+            "T3591 冷却中，优先尝试其他候选车次" in detail for _state, detail in statuses
+        ))
 
     def test_poll_loop_success_keeps_ordered_claim(self):
         guard = PassengerConflictGuard()

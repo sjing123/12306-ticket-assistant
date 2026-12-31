@@ -222,7 +222,7 @@ class RuntimePolicy:
     hit_notice_interval: float = 30.0
     sale_interval: float = 3.0
     sale_lead_seconds: float = 20.0
-    sale_window_seconds: float = 180.0
+    sale_window_seconds: float = 30.0
     success_policy: str = SUCCESS_STOP_GROUP
     max_orders: int = 0
     # 极速开售（无限制模式）：仅 MODE_SALE 生效；默认关闭以保持旧调用方的标准节奏。
@@ -268,6 +268,9 @@ class RunOutcome:
     depart_time: str = ""
     arrive_time: str = ""
     duration: str = ""
+    # 等待分配阶段的耗时与超时阈值（秒）；仅在到达确认占座/等待分配阶段后填充。
+    wait_order_seconds: Optional[float] = None
+    wait_timeout_seconds: Optional[float] = None
     # 本轮战报原始摘要（遥测 record 的本地副本）；无遥测或旧构造为 None。
     battle_report: Optional[dict] = field(default=None, repr=False)
 
