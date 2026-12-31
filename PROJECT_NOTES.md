@@ -2,9 +2,8 @@
 
 ## 路径
 
-- 源码主目录：`C:\Users\sj070\WorkBuddy\2026-12-12-23-59-46\ticket12306`
-- 便携版构建工作区：`C:\Users\sj070\Documents\deepseek-harness\default-workspace\portable_build`
-- 构建用 PyInstaller：`C:\Users\sj070\Documents\deepseek-harness\default-workspace\.build_tools`（通过 `PYTHONPATH` 使用，系统 Python 3.10.9）
+- 个人版母版与便携版构建工作区位于本地工作机，路径不随仓库公开；本文只保留通用说明。
+- 构建用 PyInstaller：本地工具目录（通过 `PYTHONPATH` 使用，系统 Python 3.10.9）
 
 ## 快速检查与完整测试
 
@@ -22,8 +21,8 @@
 
 ```powershell
 & "$env:ProgramFiles\PowerShell\7\pwsh.exe" -NoProfile -Command '
-$env:PYTHONPATH="C:\Users\sj070\Documents\deepseek-harness\default-workspace\.build_tools"
-$root="C:\Users\sj070\Documents\deepseek-harness\default-workspace\portable_build"
+$env:PYTHONPATH="<build_tools_dir>"
+$root="<portable_build_dir>"
 python -m PyInstaller --noconfirm --clean --distpath "$root\dist_onedir_new" --workpath "$root\work_onedir_new" "$root\spec_onedir\12306抢票工具.spec"
 '
 ```
@@ -110,19 +109,19 @@ python -m PyInstaller --noconfirm --clean --distpath "$root\dist_onedir_new" --w
 - 交易默认节流：`RuntimePolicy.transaction_gap=0.3`，`settings.parse_runtime` 缺省也为0.3，配置范围仍0.1–3.0。所有确认前落库、闸门、UNKNOWN 对账保护未改。
 - 新增测试：`tests/test_readiness.py`、`tests/test_waitlist.py`、更新 `tests/test_sale_mode.py`。全量离线回归：180 个 unittest 全绿（无需访问 12306）。
 
-## 本地同步规则（长期，2026-12-17 用户确认）
+## 本地同步规则（历史记录，已被单源化流程取代）
 
-- 用户日常使用的快捷方式 `C:\Users\sj070\DeskBox\脚本\12306抢票工具.lnk` 启动的是 `C:\Users\sj070\WorkBuddy\2026-12-12-23-59-46\ticket12306\启动抢票.vbs` → 同目录 `启动抢票.pyw` → `app.py` 源码版，**不是**“便携版”EXE。
-- 以后在 `C:\Users\sj070\Documents\deepseek-harness\default-workspace\12306-ticket-assistant` 完成改动并测试后，必须同时把源码、测试和说明同步到 `C:\Users\sj070\WorkBuddy\2026-12-12-23-59-46\ticket12306`（保留 `.git/.gitignore` 差异不做无谓强制覆盖；同步根目录源码/文档、`tests/`、`.github/`）。
-- 同步时不得覆盖或删除 WorkBuddy 目录里的 `config.yaml`、`cache/`（真实账号 Cookie、订单状态、偏好、日志）、`dist/` 及本地私有数据；只清理生成的 `__pycache__`/`.pytest_cache`。
-- 同步后核对两边对应文件 SHA-256 一致，并在 WorkBuddy 目录运行完整离线测试。若 WorkBuddy 中旧版 GUI 进程正在运行，不擅自终止（可能正在下单）；提醒用户关闭旧窗口后重新点快捷方式加载新代码。
+- 本地快捷方式启动的是源码版（`启动抢票.vbs` → `启动抢票.pyw` → `app.py`），**不是**“便携版”EXE。
+- 历史双仓库同步约定：在公开仓库完成改动并测试后，曾需把源码、测试和说明同步到本地个人版目录（保留 `.git/.gitignore` 差异）。
+- 同步时不得覆盖或删除本地私有数据（`config.yaml`、`cache/` 中的账号 Cookie、订单状态、偏好、日志、`dist/`）；只清理生成的 `__pycache__`/`.pytest_cache`。
+- 同步后核对两边对应文件 SHA-256 一致，并在本地目录运行完整离线测试。若旧版 GUI 进程正在运行，不擅自终止（可能正在下单）；提醒用户关闭旧窗口后重新启动加载新代码。
 
 ## v1.3.1 即时成功反馈与按账号乘车人校验（2026-12-17）
 
 - 背景：实测中账号2已于15:55:26成功下单，但旧版只在 `_remaining == 0` 的所有账号结束后才弹最终成功窗；账号1因缺少联系人反复失败且策略为“不自动停止”，导致直到用户停止后才看到成功提示。另用户在一次登录扫描后确认：勾选三位联系人=同一订单三张票。
 - 最小修复只改 `app.py` 并新增 `tests/test_app_feedback.py`：`_check_login_worker` 额外保存 `account_contacts[name]`（检查失败/失效为空列表）并由 `_on_login_check_done` 写入 `self.account_contacts`；`_contact_problems_for_jobs(jobs)` 对购买/开售/校验逐账号比较 `job.target.passengers` 与联系人并要求 `account_status == "有效"`，`start()` 在任何任务启动或保存偏好前弹窗阻止；监控模式豁免。
 - 即时提示：`_on_job_result` 收到 `OUTCOME_ORDERED` 即调用 `_announce_order_success`，立即更新 `state_var` 并 `messagebox.showinfo`；`_announced_order_runs` 以 `outcome.run_id` 去重，每个订单只弹一次。`_finish_run` 仅更新最终状态；若仍有未提示的旧路径订单才补弹，若有待核对且无未提示成功订单则单独警告。未改成功策略/提交闸门/停止语义。
-- WorkBuddy 同步：复制 `app.py` 与 `tests/test_app_feedback.py`，清理其根/tests `__pycache__`，保留 `config.yaml`、`cache/`。主仓库与 WorkBuddy 全量187个离线测试通过。
+- 本地同步：复制 `app.py` 与 `tests/test_app_feedback.py`，清理其根/tests `__pycache__`，保留 `config.yaml`、`cache/`。主仓库与本地个人版全量187个离线测试通过。
 - 发布：版本 `v1.3.1`；便携包由最终源码重打并上传 GitHub Release。后续如果再次修改，继续按上述同步规则并同步版本说明。
 
 ## v1.3.2 开售日期含当天口径、过期警告与未命中诊断（2026-12-18）
@@ -131,7 +130,7 @@ python -m PyInstaller --noconfirm --clean --distpath "$root\dist_onedir_new" --w
 - 代码：`server_clock.estimate_sale_date(travel_date,presale_days)=travel_date-(days-1)`，非法 days<1 抛错；`sale_start_datetime`、`SaleModeDialog.__init__` 与 `_recalculate_date` 统一复用。`app._sale_expired_notice`/`_format_age_text` 纯函数；过期时红色 `warning_label` 放在操作按钮前方、`_update_plan` 动态显示/隐藏，`_start` 用 `askyesno` 要求确认；无效输入清空旧警告。
 - 引擎：`candidate_and_waitlist_report` 现在保留 `not_bookable` 示例；`engine.no_hit_reason_text(report,skip=())` 将 removed/examples 压缩成中文原因；`_poll_loop` 未命中时展示原因与候补提示，优先车次场景本地再做一次 `trains=None` 的相同条件筛选，不增加网络请求；不改变候补只读发送条件、提交闸门、交易状态机。
 - 回归：`tests/test_sale_guard.py` 新增6项；`tests/test_sale_mode.py` 期望改为含当天口径。全量193离线测试通过；隔离 demo 截得红色过期警告正常排版，未读取真实界面/缓存。
-- 同步：按既定规则将源码/测试/文档同步 WorkBuddy；运行中的旧窗口需关闭重开才加载新代码。本次仅本地改进并同步，未提交、未推送、未发布新 Release。
+- 同步：按既定规则将源码/测试/文档同步到本地个人版；运行中的旧窗口需关闭重开才加载新代码。本次仅本地改进并同步，未提交、未推送、未发布新 Release。
 
 ## v1.3.3 多账号启动隔离（2026-12-18）
 
@@ -139,7 +138,7 @@ python -m PyInstaller --noconfirm --clean --distpath "$root\dist_onedir_new" --w
 - `app._contact_problem_for_job(job)` 单账号校验；`_contact_problems_for_jobs` 保持兼容；新增 `_partition_jobs_for_start(jobs)` 返回可运行任务和跳过列表。`start()` 逐账号尝试构建行程与校验：坏账号收集原因跳过，有效账号继续；状态追加“已跳过账号：…”，日志逐条记录原因且不删除凭证；仅当无可运行任务才弹“没有可运行的账号”。监控模式仍免自动下单校验。
 - UI 提示：账号页副标题/说明明确“想用哪个就勾哪个，只想用一个只勾它；一个失效只跳过自己”；未勾选账号不进入 chosen。演示截图确认新文案未溢出。
 - 测试：首次误覆盖了已存在的 `tests/test_account_isolation.py`（账号身份唯一性10项），立即从 HEAD 原样恢复，新测试另存 `tests/test_account_start_isolation.py` 7项。主仓库全量 200 项通过，其中含原身份隔离10项与新增7项。
-- 发布：版本升至 v1.3.3（一并包含 v1.3.2 开售防误配/诊断与 v1.3.3 多账号隔离）；代码、新测试、文档已同步 WorkBuddy，两边全量 200 项测试通过。提交并推送 main，由最终源码重打 v1.3.3 便携包并发布 GitHub Release；以前的 v1.3.1 仍是历史版本。
+- 发布：版本升至 v1.3.3（一并包含 v1.3.2 开售防误配/诊断与 v1.3.3 多账号隔离）；代码、新测试、文档已同步到本地个人版，两边全量 200 项测试通过。提交并推送 main，由最终源码重打 v1.3.3 便携包并发布 GitHub Release；以前的 v1.3.1 仍是历史版本。
 
 ## v1.3.19 公开版同步个人版界面稳定性修复（2026-12-24）
 
