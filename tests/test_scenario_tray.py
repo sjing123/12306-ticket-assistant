@@ -2,6 +2,7 @@
 """场景方案库 / 预约自动待命 / 系统托盘回归。"""
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 import tkinter as tk
@@ -15,7 +16,8 @@ os.environ["TICKET12306_SCENARIO_FILE"] = os.path.join(
 )
 
 from scenario_store import (  # noqa: E402
-    load_scenarios, make_scenario, save_scenarios, scenario_sale_datetime,
+    SNAPSHOT_VERSION, load_scenarios, load_scenarios_report, make_scenario,
+    save_scenarios, scenario_sale_datetime,
     scenario_sale_key, validate_schedule,
 )
 
@@ -39,6 +41,20 @@ def _cleanup(app):
     except Exception:
         pass
     app.destroy()
+
+
+def _legacy_record(**snapshot_overrides):
+    snapshot = {
+        "from_station": "长沙", "to_station": "邵阳", "train_date": "2027-01-07",
+        "seats": ["二等座"], "turbo_sale": True, "sale_interval": 0.15,
+        "sale_window_seconds": 30.0,
+    }
+    snapshot.update(snapshot_overrides)
+    return {
+        "name": "回家", "snapshot": snapshot, "sale_date": "", "sale_time": "15:45",
+        "presale_days": 15, "auto_start": True, "lead_minutes": 3,
+        "auto_mode": "sale", "last_triggered_sale_at": "", "saved_at": "2026-12-24 23:54:27",
+    }
 
 
 class ScenarioStoreTest(unittest.TestCase):
@@ -87,9 +103,100 @@ class ScenarioStoreTest(unittest.TestCase):
                 fh.write("{not json")
             self.assertEqual(load_scenarios(path), {})
 
+    def test_legacy_snapshot_migrates_old_default_turbo_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "scenarios.json")
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump({"回家": _legacy_record()}, fh, ensure_ascii=False)
+            loaded, migrated = load_scenarios_report(path)
+            self.assertEqual(migrated, ["回家"])
+            snap = loaded["回家"]["snapshot"]
+            self.assertFalse(snap["turbo_sale"])
+            self.assertEqual(snap["sale_interval"], 3.0)
+            self.assertEqual(snap["sale_window_seconds"], 30.0)
+            self.assertEqual(snap["snapshot_version"], SNAPSHOT_VERSION)
+            self.assertTrue(loaded["回家"]["snapshot_migrated"])
+            # 写回后再次加载：幂等，不再重复迁移；迁移提示保留到用户重新保存方案。
+            save_scenarios(loaded, path)
+            loaded_again, migrated_again = load_scenarios_report(path)
+            self.assertEqual(migrated_again, [])
+            self.assertFalse(loaded_again["回家"]["snapshot"]["turbo_sale"])
+            self.assertEqual(loaded_again["回家"]["snapshot"]["sale_interval"], 3.0)
+            self.assertTrue(loaded_again["回家"]["snapshot_migrated"])
+
+    def test_explicit_turbo_choice_is_preserved(self):
+        # 新保存的方案带 snapshot_version：即使用户显式选回极速也原样保留。
+        explicit = make_scenario(
+            "极速",
+            {
+                "from_station": "长沙", "to_station": "邵阳", "train_date": "2027-01-07",
+                "seats": ["二等座"], "turbo_sale": True, "sale_interval": 0.15,
+                "sale_window_seconds": 60.0,
+            },
+            sale_time="15:45",
+        )
+        self.assertEqual(explicit["snapshot"]["snapshot_version"], SNAPSHOT_VERSION)
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "scenarios.json")
+            save_scenarios({"极速": explicit}, path)
+            loaded, migrated = load_scenarios_report(path)
+            self.assertEqual(migrated, [])
+            snap = loaded["极速"]["snapshot"]
+            self.assertTrue(snap["turbo_sale"])
+            self.assertEqual(snap["sale_interval"], 0.15)
+            self.assertEqual(snap["sale_window_seconds"], 60.0)
+            self.assertNotIn("snapshot_migrated", loaded["极速"])
+        # 旧快照若不是「旧默认组合」（间隔已不低于标准下限 3 秒），同样不改节奏。
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "scenarios.json")
+            raw = _legacy_record(turbo_sale=True, sale_interval=5.0, sale_window_seconds=60.0)
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump({"回家": raw}, fh, ensure_ascii=False)
+            loaded, migrated = load_scenarios_report(path)
+            self.assertEqual(migrated, [])
+            snap = loaded["回家"]["snapshot"]
+            self.assertTrue(snap["turbo_sale"])
+            self.assertEqual(snap["sale_interval"], 5.0)
+            self.assertEqual(snap["sale_window_seconds"], 60.0)
+            self.assertEqual(snap["snapshot_version"], SNAPSHOT_VERSION)
+
 
 @unittest.skipUnless(_tk_available(), "Tk display not available")
 class ScenarioAppTest(unittest.TestCase):
+    def test_startup_migrates_legacy_scenario_and_shows_hint(self):
+        import app as app_module
+        legacy_dir = tempfile.mkdtemp(prefix="ticket12306_test_legacy_")
+        legacy_path = os.path.join(legacy_dir, "scenarios.json")
+        with open(legacy_path, "w", encoding="utf-8") as fh:
+            json.dump({"回家": _legacy_record()}, fh, ensure_ascii=False)
+        logged = []
+        original_log = app_module.App.log
+
+        def recording_log(self, message, account=""):
+            logged.append(str(message))
+            return original_log(self, message, account=account)
+
+        old_path = os.environ["TICKET12306_SCENARIO_FILE"]
+        os.environ["TICKET12306_SCENARIO_FILE"] = legacy_path
+        try:
+            with patch.object(app_module.App, "log", recording_log):
+                app = app_module.App()
+            try:
+                snap = app.scenarios["回家"]["snapshot"]
+                self.assertFalse(snap["turbo_sale"])
+                self.assertEqual(snap["sale_interval"], 3.0)
+                self.assertEqual(snap["sale_window_seconds"], 30.0)
+                self.assertTrue(any("已按新默认迁移" in line for line in logged))
+                self.assertIn("已按新默认迁移", app.state_var.get())
+                with open(legacy_path, "r", encoding="utf-8") as fh:
+                    raw = json.load(fh)
+                self.assertEqual(raw["回家"]["snapshot"]["snapshot_version"], SNAPSHOT_VERSION)
+                self.assertFalse(raw["回家"]["snapshot"]["turbo_sale"])
+            finally:
+                _cleanup(app)
+        finally:
+            os.environ["TICKET12306_SCENARIO_FILE"] = old_path
+
     def test_save_load_delete_scenario_restores_trip_and_sale_settings(self):
         import app as app_module
         app = app_module.App()
@@ -187,6 +294,20 @@ class ScenarioAppTest(unittest.TestCase):
             self.assertEqual(app.start.call_count, 1)
             self.assertEqual(load_scenarios()["返校"]["last_triggered_sale_at"], sale_key)
             app._run_scheduled_scenarios  # keep ref
+        finally:
+            _cleanup(app)
+
+    def test_scheduler_does_not_recheck_confirmed_expired_account(self):
+        app, record = self._scheduled_app("sale")
+        try:
+            epoch = scenario_sale_datetime(record).timestamp()
+            app.account_status = {"账号A": "失效"}
+            app.account_contacts = {}
+            for delta in (-120, -110, -100):
+                self.assertIsNone(app._run_scheduled_scenarios(now=epoch + delta))
+            app.check_login.assert_not_called()
+            app.start.assert_not_called()
+            self.assertIn("等待登录", app.state_var.get())
         finally:
             _cleanup(app)
 

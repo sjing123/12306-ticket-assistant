@@ -205,10 +205,16 @@ class NotifyConfig:
     wecom_webhook: str = field(default="", repr=False)
     serverchan_key: str = field(default="", repr=False)
     bark_url: str = field(default="", repr=False)
+    feishu_webhook: str = field(default="", repr=False)
+    dingtalk_webhook: str = field(default="", repr=False)
+    custom_webhook: str = field(default="", repr=False)
 
     @property
     def enabled(self) -> bool:
-        return bool(self.wecom_webhook or self.serverchan_key or self.bark_url)
+        return bool(
+            self.wecom_webhook or self.serverchan_key or self.bark_url
+            or self.feishu_webhook or self.dingtalk_webhook or self.custom_webhook
+        )
 
 
 @dataclass(frozen=True)
@@ -223,6 +229,9 @@ class RuntimePolicy:
     sale_interval: float = 3.0
     sale_lead_seconds: float = 20.0
     sale_window_seconds: float = 30.0
+    # 开售后「捡漏缓速档」（可选、默认关）：冲刺窗口结束后的一段时间内使用较快间隔。
+    post_window_fast_seconds: float = 0.0
+    post_window_interval: float = 2.0
     success_policy: str = SUCCESS_STOP_GROUP
     max_orders: int = 0
     # 极速开售（无限制模式）：仅 MODE_SALE 生效；默认关闭以保持旧调用方的标准节奏。

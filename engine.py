@@ -58,6 +58,11 @@ logger = logging.getLogger("ticket12306.engine")
 
 # 开售前多久进入就绪预热；预热在开始待命查票前完成。
 SALE_WARMUP_LEAD_SECONDS = 30.0
+POST_WINDOW_MIN_INTERVAL = 0.5
+# 长时间待命二次粗校时：预热校时后距开售仍超过 LONG_STANDBY_RESYNC_SECONDS 秒时，
+# 在 wake_at 前 LONG_STANDBY_RESYNC_LEAD_SECONDS 秒再做一次单样本粗校时。
+LONG_STANDBY_RESYNC_SECONDS = 300.0
+LONG_STANDBY_RESYNC_LEAD_SECONDS = 3.0
 # 极速开售（仅 MODE_SALE + turbo_sale）：单账号仍严格串行；被限流/异常后放慢并保持一段冷却。
 TURBO_BACKGROUND_FACTOR = 0.85
 TURBO_RISK_HOLD_SECONDS = 10.0
@@ -1863,6 +1868,15 @@ class AccountRunner(TelemetryMixin):
         if not self._warmup_done and self.clock.now() < sale_epoch + window:
             self._warmup_sale(sess)
 
+        # 长时间待命二次粗校时：预热校时后距开售仍超过 300 秒（例如 sale_lead_seconds 设得较大）时，
+        # 在 wake_at 前 3 秒（不挤占待命首轮查票）再做一次单样本粗校时，防止系统时钟漂移；
+        # 已做过毫秒级精校（极速开售）时不覆盖精校结果，失败只告警不阻断。
+        resync_at = self._long_standby_resync_at(sale_epoch, wake_at)
+        if resync_at is not None:
+            if self._wait_until(resync_at, "距开售二次校时"):
+                return RunOutcome(OUTCOME_STOPPED, message="开售二次校时等待期间已停止")
+            self._resync_coarse_clock(sess)
+
         now = self.clock.now()
         if now < wake_at:
             self._log(
@@ -1905,6 +1919,53 @@ class AccountRunner(TelemetryMixin):
             baseline_prefetched=self._prefetched_baseline is not None,
         )
         return None
+
+    def _long_standby_resync_at(self, sale_epoch: float, wake_at: float) -> Optional[float]:
+        """是否需要并在何时做长时间待命二次粗校时；返回需等待到的时刻，不需要时返回 None。"""
+        if getattr(self.clock, "precise", False):
+            # 已做毫秒级精校（极速开售）时不覆盖精校结果。
+            return None
+        now = self.clock.now()
+        if sale_epoch - now <= LONG_STANDBY_RESYNC_SECONDS:
+            return None
+        target = wake_at - LONG_STANDBY_RESYNC_LEAD_SECONDS
+        if now >= target:
+            # 预留的 3 秒余量已过：宁可不校时，也不挤占待命首轮查票。
+            return None
+        return target
+
+    def _resync_coarse_clock(self, sess) -> None:
+        """二次单样本粗校时（只读 HTTP Date）；记录前后偏差变化，失败只告警不阻断。"""
+        before = float(getattr(self.clock, "offset", 0.0) or 0.0)
+        try:
+            try:
+                offset = self.clock.sync(sess, samples=1)
+            except TypeError:
+                # 兼容测试或外部注入的旧时钟实现。
+                offset = self.clock.sync(sess)
+            roundtrip = float(getattr(self.clock, "roundtrip", 0.0) or 0.0)
+            uncertainty = float(getattr(self.clock, "uncertainty", 0.0) or 0.0)
+            delta = float(offset) - before
+            self._log(
+                logging.INFO,
+                "长时间待命二次粗校时完成：偏差 %+.3f → %+.3f 秒（变化 %+.3f 秒），往返 %.2f 秒，估算误差 ±%.2f 秒",
+                before, float(offset), delta, roundtrip, uncertainty,
+            )
+            self.timeline.mark(
+                "clock_resync_done", offset=float(offset), delta=delta,
+                roundtrip=roundtrip, uncertainty=uncertainty, samples=1,
+            )
+            record_last_clock_sync(
+                offset=float(offset), uncertainty=uncertainty, roundtrip=roundtrip,
+                kind="coarse", samples=1,
+            )
+        except Exception as exc:
+            self._log(
+                logging.WARNING, "长时间待命二次粗校时失败，沿用原校时：%s", redact_text(exc),
+            )
+            self.timeline.mark(
+                "clock_resync_failed", level=logging.WARNING, error=exc.__class__.__name__,
+            )
 
     def _warmup_sale(self, sess) -> None:
         """开售前预热只做只读检查：查询路径、未完成订单基线、乘车人联系人。
@@ -2097,12 +2158,41 @@ class AccountRunner(TelemetryMixin):
             )
         if not self._sale_end_logged:
             self._sale_end_logged = True
-            self._log(
-                logging.INFO,
-                "开售冲刺窗口结束，切换常规监控继续捡漏（间隔 %.1f 秒）",
-                self.policy.poll_interval,
+            post_seconds = max(0.0, float(getattr(self.policy, "post_window_fast_seconds", 0.0) or 0.0))
+            if post_seconds > 0:
+                post_interval = max(
+                    POST_WINDOW_MIN_INTERVAL,
+                    float(getattr(self.policy, "post_window_interval", 2.0) or 2.0),
+                )
+                self._log(
+                    logging.INFO,
+                    "开售冲刺窗口结束，进入 %.0f 秒捡漏缓速档（约每 %.1f 秒查票），之后恢复常规监控（间隔 %.1f 秒）",
+                    post_seconds, post_interval, self.policy.poll_interval,
+                )
+                self.timeline.mark(
+                    "sprint_exit", poll_interval=self.policy.poll_interval,
+                    post_window_fast_seconds=post_seconds, post_window_interval=post_interval,
+                )
+            else:
+                self._log(
+                    logging.INFO,
+                    "开售冲刺窗口结束，切换常规监控继续捡漏（间隔 %.1f 秒）",
+                    self.policy.poll_interval,
+                )
+                self.timeline.mark("sprint_exit", poll_interval=self.policy.poll_interval)
+        post_seconds = max(0.0, float(getattr(self.policy, "post_window_fast_seconds", 0.0) or 0.0))
+        if post_seconds > 0 and now < end_epoch + post_seconds:
+            # 缓速档期间仍遵守限流/风控冷却：冷却期内退回常规间隔，不放大请求。
+            if (
+                time.monotonic() < self._risk_cooldown_until
+                or time.monotonic() < self._challenge_cooldown_until
+            ):
+                return base
+            post_interval = max(
+                POST_WINDOW_MIN_INTERVAL,
+                float(getattr(self.policy, "post_window_interval", 2.0) or 2.0),
             )
-            self.timeline.mark("sprint_exit", poll_interval=self.policy.poll_interval)
+            return post_interval * random.uniform(0.95, 1.05)
         return base
 
     def _schedule_wait(

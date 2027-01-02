@@ -101,12 +101,73 @@ def build_update_message(info: dict | None, current_version: str, *, is_public: 
     url = str(info.get("url") or RELEASES_URL)
     if is_public:
         if is_newer(tag, current):
-            return (
+            message = (
                 "发现公开版新版本：%s（当前 v%s）\n更新说明/下载：%s\n"
                 "下载新版后退出本程序（可从托盘退出），解压/覆盖后重新启动即可。" % (tag, current, url)
             )
-        return "当前公开版已是最新：v%s（GitHub 最新：%s）\n发布页：%s" % (current, tag, url)
-    return (
-        "个人版当前版本：v%s\nGitHub 公开仓库最新版本：%s（个人版与公开版版本号各自独立）\n发布页：%s"
-        % (current, tag, url)
-    )
+        else:
+            message = "当前公开版已是最新：v%s（GitHub 最新：%s）\n发布页：%s" % (current, tag, url)
+    else:
+        message = (
+            "个人版当前版本：v%s\nGitHub 公开仓库最新版本：%s（个人版与公开版版本号各自独立）\n发布页：%s"
+            % (current, tag, url)
+        )
+    details = _release_detail_lines(info)
+    if details:
+        message += "\n\n" + "\n".join(details)
+    return message
+
+
+def _release_detail_lines(info: dict) -> list[str]:
+    """Release 摘要与附件 SHA-256（Release API 里没有 digest 时提示以发布页为准）。"""
+    lines: list[str] = []
+    summary = str(info.get("release_summary") or "").strip()
+    if summary:
+        lines.append("更新摘要（Release 正文节选）：")
+        lines.extend("  " + line for line in summary.splitlines()[:8] if line.strip())
+    for asset in (info.get("assets") or [])[:3]:
+        if not isinstance(asset, dict):
+            continue
+        name = str(asset.get("name") or "")
+        sha = str(asset.get("sha256") or "")
+        if name:
+            lines.append(
+                "附件：%s%s" % (name, ("  SHA-256: " + sha) if sha else "（SHA-256 见发布页）")
+            )
+    return lines
+
+
+def fetch_release_details(tag: str, timeout: float = 2.5) -> dict:
+    """尽力读取 GitHub Release 详情：摘要 + 附件名/SHA-256；失败返回 {}（不影响版本检查）。"""
+    tag_text = str(tag or "").strip()
+    if not tag_text:
+        return {}
+    url = "https://api.github.com/repos/%s/releases/tags/%s" % (REPO, tag_text)
+    data = _get_json(url, timeout=timeout)
+    if not isinstance(data, dict):
+        return {}
+    body = str(data.get("body") or "").replace("\r\n", "\n").strip()
+    summary = (body[:500] + "…") if len(body) > 500 else body
+    body_hashes = re.findall(r"(?i)\b[0-9a-f]{64}\b", body)
+    assets = []
+    for item in data.get("assets") or []:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "")
+        if not name:
+            continue
+        digest = str(item.get("digest") or "").strip()
+        sha = ""
+        if digest.lower().startswith("sha256:"):
+            sha = digest.split(":", 1)[1].strip()
+        elif re.fullmatch(r"[0-9a-fA-F]{64}", digest):
+            sha = digest
+        if not sha and len(body_hashes) == 1 and name.lower().endswith(".zip"):
+            # 发布说明只写了一个 SHA-256 时，归到便携版 zip 附件（若有多个哈希则不猜）。
+            sha = body_hashes[0].lower()
+        assets.append({"name": name, "size": item.get("size"), "sha256": sha})
+    return {
+        "release_summary": summary,
+        "assets": assets,
+        "published_at": str(data.get("published_at") or ""),
+    }

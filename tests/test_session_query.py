@@ -122,6 +122,20 @@ class QueryParsingTest(unittest.TestCase):
         self.assertEqual(len(tickets), 1)
         self.assertEqual(c_url, "leftTicket/queryZ")
         self.assertEqual(resolve_query_url(c_url), "https://kyfw.12306.cn/otn/leftTicket/queryZ")
+        self.assertEqual(
+            resolve_query_url("https://kyfw.12306.cn/otn/leftTicket/queryA"),
+            "https://kyfw.12306.cn/otn/leftTicket/queryA",
+        )
+
+    def test_resolve_query_url_rejects_non_official_or_http_hosts(self):
+        for bad in (
+            "http://kyfw.12306.cn/otn/leftTicket/queryA",
+            "https://evil.example.com/otn/leftTicket/queryA",
+            "https://evil12306.cn/otn/leftTicket/queryA",
+            "https://kyfw.12306.cn.evil.com/query",
+        ):
+            with self.assertRaises(ProtocolChanged):
+                resolve_query_url(bad)
 
     def test_all_rows_bad_is_protocol_changed(self):
         resp = make_response(json_body={

@@ -731,7 +731,9 @@ class TurboBoundaryBurstTest(TurboSaleBase):
             policy, clock or FakeClock(self.sale_epoch), mode=mode, session_factory=factory,
         )
         runner._sale_epoch = self.sale_epoch
-        runner._query_url = "https://example.invalid/queryG"
+        # 查询地址白名单只允许 12306 官方 HTTPS 域名；测试夹具用官方形态的占位主机，
+        # 真实网络请求仍由 FakeProbeSession 的 responder 拦截，不会访问外网。
+        runner._query_url = "https://kyfw.12306.cn/otn/leftTicket/queryG"
         runner._sale_start_logged = True
         runner._execute_order = MagicMock(
             return_value=RunOutcome(OUTCOME_ORDERED, order_ids=("E_BURST",))

@@ -86,6 +86,8 @@ def default_preferences() -> dict:
         "presale_days": 15,
         "sale_lead_seconds": 20,
         "sale_window_seconds": 30,
+        "post_window_fast_seconds": 0,
+        "post_window_interval": 2.0,
         "turbo_sale": False,
         # 开售前保活/预检：公开版默认关闭（由用户在界面勾选开启）；个人版沿用原有保活，默认开启。
         "presale_keepalive": not IS_PUBLIC,
@@ -188,6 +190,8 @@ def load_ui_preferences(path: str = PREF_FILE) -> dict:
     for key, minimum, maximum in (
         ("sale_lead_seconds", 0, 600),
         ("sale_window_seconds", 10, 1800),
+        ("post_window_fast_seconds", 0, 600),
+        ("post_window_interval", 0.5, 30),
     ):
         value = raw.get(key)
         if isinstance(value, (int, float)) and not isinstance(value, bool) and minimum <= value <= maximum:

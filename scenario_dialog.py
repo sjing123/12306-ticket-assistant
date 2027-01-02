@@ -3,14 +3,29 @@
 from __future__ import annotations
 
 import tkinter as tk
-from tkinter import messagebox, ttk
+from tkinter import filedialog, messagebox, ttk
 
-from scenario_store import PRESET_NAMES, scenario_sale_datetime
+from scenario_store import (
+    PRESET_NAMES, export_scenarios_to_file, import_scenarios_from_file,
+    save_scenarios, scenario_sale_datetime,
+)
 from profile_config import IS_PUBLIC
 from ui_dialogs import TimePicker
 from ui_kit import (
     BG, Card, DialogHeader, MUTED, PRIMARY_DARK, ROW_BG, SURFACE, TEXT, TEXT_SECONDARY,
 )
+
+
+def _pacing_summary(snapshot: dict) -> str:
+    """方案快照里的开售节奏摘要（供方案库列表显示，便于确认迁移后的默认值）。"""
+    mode = "极速开售" if snapshot.get("turbo_sale") is True else "标准"
+    parts = []
+    for key, label in (("sale_window_seconds", "开售冲刺窗口"), ("sale_interval", "间隔")):
+        raw = snapshot.get(key)
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            parts.append("%s %g 秒" % (label, float(raw)))
+    detail = "（%s）" % "，".join(parts) if parts else ""
+    return "节奏：%s%s" % (mode, detail)
 
 
 class ScenarioDialog(tk.Toplevel):
@@ -116,6 +131,10 @@ class ScenarioDialog(tk.Toplevel):
                    command=self._load_selected).pack(side="left", padx=(0, 6))
         ttk.Button(buttons, text="删除所选", style="SmallDanger.TButton",
                    command=self._delete_selected).pack(side="left")
+        ttk.Button(buttons, text="导出方案", style="Small.TButton",
+                   command=self._export_scenarios).pack(side="left", padx=(6, 0))
+        ttk.Button(buttons, text="导入方案", style="Small.TButton",
+                   command=self._import_scenarios).pack(side="left", padx=(6, 0))
         ttk.Button(buttons, text="关闭", style="Ghost.TButton",
                    command=self._close).pack(side="right")
         for variable in (self.sale_time_var, self.sale_date_var, self.lead_var):
@@ -158,7 +177,24 @@ class ScenarioDialog(tk.Toplevel):
             "预约：开售前 %s 分钟自动开始（%s）" % (record.get("lead_minutes", 3), mode)
             if record.get("auto_start") else "预约：未启用"
         )
-        return "%s\n车次：%s；席别：%s\n开售：%s；%s" % (trip, trains, seats, sale_text, schedule)
+        lines = [
+            "%s\n车次：%s；席别：%s\n开售：%s；%s" % (trip, trains, seats, sale_text, schedule),
+            _pacing_summary(snapshot),
+        ]
+        if record.get("snapshot_migrated"):
+            lines.append("提示：该方案已按新默认迁移（极速开售关闭、冲刺窗口 30 秒），可再次编辑后重新保存。")
+        if record.get("last_triggered_at"):
+            lines.append("上次触发：%s" % record["last_triggered_at"])
+        if record.get("last_result_outcome"):
+            result_text = str(record["last_result_outcome"])
+            if record.get("last_result_at"):
+                result_text += "（%s）" % record["last_result_at"]
+            if record.get("last_result_message"):
+                result_text += "：%s" % record["last_result_message"]
+            lines.append("上次结果：" + result_text)
+        elif record.get("last_triggered_at"):
+            lines.append("上次结果：已触发（运行尚未结束或结果未回写）")
+        return "\n".join(lines)
 
     def refresh(self, select: str | None = None) -> None:
         current = select if select is not None else self._selected_name()
@@ -249,6 +285,66 @@ class ScenarioDialog(tk.Toplevel):
             return
         self.app.delete_scenario(name)
         self.refresh()
+
+    def _export_scenarios(self) -> None:
+        """导出方案库为 JSON（只含方案设置，不含账号 Cookie/绑定）。"""
+        path = filedialog.asksaveasfilename(
+            parent=self, defaultextension=".json", initialfile="12306场景方案.json",
+            filetypes=[("JSON", "*.json")],
+        )
+        if not path:
+            return
+        try:
+            export_scenarios_to_file(self.app.scenarios, path)
+        except Exception as exc:
+            messagebox.showwarning("导出方案失败", str(exc), parent=self)
+            return
+        self.app.log("已导出场景方案库到：%s（不含账号/Cookie）" % path)
+        messagebox.showinfo(
+            "导出完成",
+            "已导出 %d 个方案到：\n%s\n\n文件只含方案设置，不含账号 Cookie/令牌与账号绑定。"
+            % (len(self.app.scenarios), path),
+            parent=self,
+        )
+
+    def _import_scenarios(self) -> None:
+        """从 JSON 导入方案（逐条校验；同名方案确认后覆盖）。"""
+        path = filedialog.askopenfilename(
+            parent=self, filetypes=[("JSON", "*.json"), ("所有文件", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            imported, errors = import_scenarios_from_file(path)
+        except Exception as exc:
+            messagebox.showwarning("导入方案失败", str(exc), parent=self)
+            return
+        if not imported:
+            messagebox.showwarning(
+                "导入方案", "没有可导入的有效方案。\n" + "\n".join(errors[:5]), parent=self,
+            )
+            return
+        existing = sorted(set(imported) & set(self.app.scenarios))
+        if existing and not messagebox.askyesno(
+            "导入方案",
+            "以下同名方案已存在，导入会覆盖它们：\n%s\n\n继续导入？" % "、".join(existing),
+            parent=self,
+        ):
+            return
+        self.app.scenarios.update(imported)
+        try:
+            save_scenarios(self.app.scenarios)
+        except Exception as exc:
+            messagebox.showwarning("保存方案失败", str(exc), parent=self)
+            return
+        self.refresh(select=sorted(imported)[0])
+        summary = "已导入 %d 个方案" % len(imported)
+        if existing:
+            summary += "（覆盖同名 %d 个）" % len(existing)
+        if errors:
+            summary += "；跳过 %d 条无效记录" % len(errors)
+        self.app.log(summary)
+        messagebox.showinfo("导入完成", summary, parent=self)
 
     def _close(self) -> None:
         try:

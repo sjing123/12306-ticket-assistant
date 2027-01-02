@@ -68,6 +68,39 @@ def bark(base_url: str, title: str, text: str) -> None:
         raise RuntimeError("Bark 返回业务失败（code=%s）" % redact_text(body.get("code")))
 
 
+def feishu(webhook: str, title: str, text: str) -> None:
+    """飞书自定义机器人（webhook）：POST {"msg_type":"text","content":{"text":...}}。"""
+    if not webhook:
+        return
+    body_text = "%s\n%s" % (title, text)
+    raw = _post_json(webhook, {"msg_type": "text", "content": {"text": body_text}})
+    body = _read_json_response(raw)
+    if isinstance(body, dict):
+        code = body.get("code", body.get("StatusCode"))
+        if code not in (None, 0, "0"):
+            raise RuntimeError("飞书返回业务失败（code=%s）" % redact_text(code))
+
+
+def dingtalk(webhook: str, title: str, text: str) -> None:
+    """钉钉自定义机器人（webhook）：POST {"msgtype":"text","text":{"content":...}}。"""
+    if not webhook:
+        return
+    body_text = "%s\n%s" % (title, text)
+    raw = _post_json(webhook, {"msgtype": "text", "text": {"content": body_text}})
+    body = _read_json_response(raw)
+    if isinstance(body, dict):
+        code = body.get("errcode")
+        if code not in (None, 0, "0"):
+            raise RuntimeError("钉钉返回业务失败（errcode=%s）" % redact_text(code))
+
+
+def custom_webhook(url: str, title: str, text: str) -> None:
+    """自定义 Webhook：POST JSON {"title": title, "text": text}，HTTP 非 2xx 视为失败。"""
+    if not url:
+        return
+    _post_json(url, {"title": title, "text": text})
+
+
 def send_all_sync(cfg: NotifyConfig, title: str, text: str) -> list[str]:
     """依次发送已配置渠道；返回失败渠道名，不记录密钥或完整 URL。"""
     body = "%s\n%s" % (title, text)
@@ -76,6 +109,9 @@ def send_all_sync(cfg: NotifyConfig, title: str, text: str) -> list[str]:
         ("企业微信", lambda: wecom(cfg.wecom_webhook, body)),
         ("Server酱", lambda: serverchan(cfg.serverchan_key, title, text)),
         ("Bark", lambda: bark(cfg.bark_url, title, text)),
+        ("飞书", lambda: feishu(getattr(cfg, "feishu_webhook", ""), title, text)),
+        ("钉钉", lambda: dingtalk(getattr(cfg, "dingtalk_webhook", ""), title, text)),
+        ("自定义Webhook", lambda: custom_webhook(getattr(cfg, "custom_webhook", ""), title, text)),
     )
     for name, action in channels:
         if name == "企业微信" and not cfg.wecom_webhook:
@@ -83,6 +119,12 @@ def send_all_sync(cfg: NotifyConfig, title: str, text: str) -> list[str]:
         if name == "Server酱" and not cfg.serverchan_key:
             continue
         if name == "Bark" and not cfg.bark_url:
+            continue
+        if name == "飞书" and not getattr(cfg, "feishu_webhook", ""):
+            continue
+        if name == "钉钉" and not getattr(cfg, "dingtalk_webhook", ""):
+            continue
+        if name == "自定义Webhook" and not getattr(cfg, "custom_webhook", ""):
             continue
         try:
             action()

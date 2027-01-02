@@ -181,6 +181,9 @@ class SaleModeDialog(tk.Toplevel):
         self.sale_date_var = tk.StringVar(value=default_sale_date.strftime("%Y-%m-%d"))
         self.lead_var = tk.StringVar(value="%g" % float(cfg["sale_lead_seconds"]))
         self.window_var = tk.StringVar(value="%g" % float(cfg["sale_window_seconds"]))
+        self.post_window_var = tk.StringVar(
+            value="%g" % float(cfg.get("post_window_fast_seconds", 0.0) or 0.0)
+        )
         self.turbo_var = tk.BooleanVar(value=bool(cfg.get("turbo_sale", False)))
         self.interval_var = tk.StringVar(value="%g" % float(cfg["sale_interval"]))
         # 只读观测（dry-run）：每次打开弹窗默认关闭，避免原本要买票时误用观测。
@@ -373,6 +376,7 @@ class SaleModeDialog(tk.Toplevel):
         for label, variable, low, high, increment, suffix in (
             ("开售前提前查票", self.lead_var, 0, 600, 1, "秒"),
             ("开售冲刺时长", self.window_var, 10, 1800, 1, "秒"),
+            ("开售后缓速档（0=关）", self.post_window_var, 0, 600, 10, "秒"),
             (
                 "冲刺查票间隔", self.interval_var,
                 TURBO_SALE_MIN_INTERVAL if self.turbo_var.get() else STANDARD_SALE_MIN_INTERVAL,
@@ -436,7 +440,7 @@ class SaleModeDialog(tk.Toplevel):
         for variable in (
             self.sale_time_var, self.presale_days_var, self.sale_date_var,
             self.lead_var, self.window_var, self.interval_var, self.turbo_var,
-            self.observe_var, self.experiment_tag_var,
+            self.observe_var, self.experiment_tag_var, self.post_window_var,
         ):
             variable.trace_add("write", self._update_plan)
         self.bind("<Escape>", lambda event: self.destroy())
@@ -616,11 +620,26 @@ class SaleModeDialog(tk.Toplevel):
             raise ValueError("提前天数应在 1 到 60 之间")
         return sale_dt, date_text, sale_time, lead, window, interval, days
 
+    def _parse_post_window(self) -> float:
+        """开售后捡漏缓速档时长（秒）；0 表示关闭（默认）。"""
+        var = getattr(self, "post_window_var", None)
+        if var is None:
+            # 兼容旧测试/外部替身：没有该控件时按关闭处理。
+            return 0.0
+        try:
+            seconds = float(var.get())
+        except (TypeError, ValueError) as exc:
+            raise ValueError("开售后捡漏缓速档应为 0 到 600 的秒数（0=关闭）") from exc
+        if not (0 <= seconds <= 600):
+            raise ValueError("开售后捡漏缓速档应为 0 到 600 的秒数（0=关闭）")
+        return seconds
+
     def _update_plan(self, *_args):
         if not getattr(self, "_syncing_tag", False) and hasattr(self, "experiment_tag_box"):
             self._refresh_experiment_tag()
         try:
             sale_dt, date_text, sale_time, lead, window, interval, days = self._parse_timing()
+            post_seconds = SaleModeDialog._parse_post_window(self)
         except (ValueError, TypeError):
             self.plan_var.set("请检查开售日期、起售时间与节奏参数。")
             self.expired_var.set("")
@@ -669,6 +688,27 @@ class SaleModeDialog(tk.Toplevel):
                 "保持原有保守下限；限流自动退避。"
                 % regular_queries
             )
+        if post_seconds > 0:
+            try:
+                post_interval = float(self.app.sale_cfg.get("post_window_interval", 2.0) or 2.0)
+            except (AttributeError, TypeError, ValueError):
+                post_interval = 2.0
+            post_interval = max(0.5, post_interval)
+            try:
+                normal_interval = float(self.app.prefs.get("interval", "4") or 4)
+            except (AttributeError, TypeError, ValueError):
+                normal_interval = 4.0
+            normal_interval = max(0.5, normal_interval)
+            extra_queries = max(
+                0, int(post_seconds / post_interval) - int(post_seconds / normal_interval)
+            )
+            plan += (
+                "\n捡漏缓速档：已启用缓速档，预计额外 %d 次查询"
+                "（冲刺结束后 %g 秒内约每 %g 秒查票，之后恢复常规监控）。"
+                % (extra_queries, post_seconds, post_interval)
+            )
+        else:
+            plan += "\n捡漏缓速档：未启用（默认关闭）。"
         try:
             last_sync = get_last_clock_sync()
         except Exception:
@@ -729,6 +769,7 @@ class SaleModeDialog(tk.Toplevel):
     def _start(self):
         try:
             sale_dt, date_text, sale_time, lead, window, interval, days = self._parse_timing()
+            post_seconds = SaleModeDialog._parse_post_window(self)
         except (ValueError, TypeError) as exc:
             messagebox.showwarning("开售模式配置需调整", str(exc), parent=self)
             return
@@ -756,6 +797,7 @@ class SaleModeDialog(tk.Toplevel):
             "presale_days": days,
             "sale_lead_seconds": lead,
             "sale_window_seconds": window,
+            "post_window_fast_seconds": post_seconds,
             "turbo_sale": turbo_enabled,
             "sale_interval": interval,
         })
@@ -801,18 +843,23 @@ class NotifySettingsDialog(tk.Toplevel):
         self.bark_var = tk.StringVar(value=str(getattr(cfg, "bark_url", "") or ""))
         self.serverchan_var = tk.StringVar(value=str(getattr(cfg, "serverchan_key", "") or ""))
         self.wecom_var = tk.StringVar(value=str(getattr(cfg, "wecom_webhook", "") or ""))
+        self.feishu_var = tk.StringVar(value=str(getattr(cfg, "feishu_webhook", "") or ""))
+        self.dingtalk_var = tk.StringVar(value=str(getattr(cfg, "dingtalk_webhook", "") or ""))
+        self.custom_var = tk.StringVar(value=str(getattr(cfg, "custom_webhook", "") or ""))
         self.show_vars_var = tk.BooleanVar(value=False)
         self.status_var = tk.StringVar(value=self._status_text(cfg))
         self._secret_entries: list[ttk.Entry] = []
 
         DialogHeader(
             self, "通知设置 · 手机推送",
-            "下单成功后立即推送到手机；支持 Bark、Server酱、企业微信机器人",
+            "下单成功后立即推送到手机；支持 Bark、Server酱、企业微信、飞书、钉钉与自定义 Webhook",
         ).pack(fill="x")
 
         card = Card(self, padding=(22, 16))
         card.pack(fill="both", expand=True, padx=16, pady=14)
-        body = card.body
+        self.notify_scroll = ScrollFrame(card.body, bg=SURFACE, horizontal=False, vertical=True)
+        self.notify_scroll.pack(fill="both", expand=True)
+        body = self.notify_scroll.inner
 
         top = tk.Frame(body, bg=SURFACE)
         top.pack(fill="x")
@@ -839,12 +886,24 @@ class NotifySettingsDialog(tk.Toplevel):
             body, "企业微信机器人（可选）", self.wecom_var,
             "企业微信群聊 → 添加群机器人 → 复制 Webhook 地址。",
         )
+        self._add_channel(
+            body, "飞书机器人（可选）", self.feishu_var,
+            "飞书群 → 群机器人 → 自定义机器人 → 复制 Webhook 地址（https://open.feishu.cn/open-apis/bot/v2/hook/...）。",
+        )
+        self._add_channel(
+            body, "钉钉机器人（可选）", self.dingtalk_var,
+            "钉钉群 → 群机器人 → 自定义机器人 → 复制 Webhook 地址（https://oapi.dingtalk.com/robot/send?access_token=...）。",
+        )
+        self._add_channel(
+            body, "自定义 Webhook（可选）", self.custom_var,
+            '任意 https 地址；将 POST JSON {"title": 标题, "text": 正文}，HTTP 2xx 视为成功。',
+        )
 
         tk.Label(
             body,
             text="保存后：下单成功会立刻推送订单号、车次、乘车人，并在 10 / 20 / 25 分钟提醒付款。\n"
                  "电脑关闭期间无法推送；未到期的付款提醒会在下次打开程序时恢复（需在到期前重新打开）。\n"
-                 "密钥仅保存在本机 config.yaml；不要分享配置文件或截图。",
+                 "密钥仅保存在本机 config.yaml（Windows 上用当前用户 DPAPI 加密存储）；不要分享配置文件或截图。",
             bg=SURFACE, fg=MUTED, justify="left", anchor="w", wraplength=800,
             font=("Microsoft YaHei UI", 9),
         ).pack(anchor="w", fill="x", pady=(12, 0))
@@ -916,6 +975,12 @@ class NotifySettingsDialog(tk.Toplevel):
             names.append("Server酱")
         if getattr(cfg, "wecom_webhook", ""):
             names.append("企业微信")
+        if getattr(cfg, "feishu_webhook", ""):
+            names.append("飞书")
+        if getattr(cfg, "dingtalk_webhook", ""):
+            names.append("钉钉")
+        if getattr(cfg, "custom_webhook", ""):
+            names.append("自定义Webhook")
         return ("当前已启用：" + "、".join(names)) if names else "当前未配置任何通知渠道（手机不会收到推送）"
 
     def _collect_config(self):
@@ -923,6 +988,9 @@ class NotifySettingsDialog(tk.Toplevel):
             "bark_url": self.bark_var.get().strip(),
             "serverchan_key": self.serverchan_var.get().strip(),
             "wecom_webhook": self.wecom_var.get().strip(),
+            "feishu_webhook": self.feishu_var.get().strip(),
+            "dingtalk_webhook": self.dingtalk_var.get().strip(),
+            "custom_webhook": self.custom_var.get().strip(),
         }
         try:
             return parse_notify(raw)

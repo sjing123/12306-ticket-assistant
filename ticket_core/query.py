@@ -64,8 +64,19 @@ def resolve_query_url(value: str) -> str:
     if not text:
         return ""
     if text.startswith(("http://", "https://")):
+        parsed = urllib.parse.urlsplit(text)
+        host = (parsed.hostname or "").lower()
+        # 查询地址来自 12306 初始化页；只允许官方 HTTPS 域名，防止响应被劫持后把带凭据的
+        # 查询请求引向第三方（Cookie 已绑定 .12306.cn 域，这里再加一层显式白名单）。
+        if parsed.scheme != "https" or not (host == "12306.cn" or host.endswith(".12306.cn")):
+            raise ProtocolChanged("查询地址不在 12306 官方 HTTPS 白名单内，已拒绝使用")
         return text
-    return urljoin(QUERY_BASE, text.lstrip("/"))
+    resolved = urljoin(QUERY_BASE, text.lstrip("/"))
+    parsed = urllib.parse.urlsplit(resolved)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or not (host == "12306.cn" or host.endswith(".12306.cn")):
+        raise ProtocolChanged("查询地址不在 12306 官方 HTTPS 白名单内，已拒绝使用")
+    return resolved
 
 
 def discover_query_path(sess: RailSession) -> str:
@@ -436,6 +447,19 @@ def candidate_and_waitlist_report(
         "seat_or_inventory": [],
         "not_bookable": [],
     }
+    decisions: list[dict] = []
+
+    def note_decision(ticket: dict, outcome: str, reason: str = ""):
+        decisions.append({
+            "row_key": ticket_row_key(ticket),
+            "train_code": str(ticket.get("train_code") or ""),
+            "from_code": str(ticket.get("from_code") or "").upper(),
+            "to_code": str(ticket.get("to_code") or "").upper(),
+            "start_time": str(ticket.get("start_time") or ""),
+            "arrive_time": str(ticket.get("arrive_time") or ""),
+            "outcome": str(outcome),
+            "reason": str(reason),
+        })
 
     def add_example(key: str, item: dict):
         bucket = examples[key]
@@ -450,6 +474,10 @@ def candidate_and_waitlist_report(
             by_code.setdefault(str(ticket.get("train_code", "")).upper(), []).append(ticket)
         ordered = [ticket for code in whitelist for ticket in by_code.get(code, [])]
         removed["not_whitelisted"] = len(tickets) - len(ordered)
+        whitelist_codes = set(whitelist)
+        for ticket in tickets:
+            if str(ticket.get("train_code", "")).upper() not in whitelist_codes:
+                note_decision(ticket, "removed", "not_whitelisted")
     else:
         ordered = sorted(tickets, key=lambda ticket: _ticket_sort_key(ticket, sort_by))
 
@@ -460,11 +488,13 @@ def candidate_and_waitlist_report(
         code = str(ticket.get("train_code", "")).upper()
         if code in excluded:
             removed["excluded_trains"] += 1
+            note_decision(ticket, "removed", "excluded_trains")
             continue
         type_key = train_type_key(code)
         if allowed_types is not None and type_key not in allowed_types:
             removed["train_type"] += 1
             add_example("train_type", {"train_code": code, "train_type": type_key})
+            note_decision(ticket, "removed", "train_type")
             continue
         if (depart_from, depart_to) != ("00:00", "23:59"):
             if not _within_window(ticket.get("start_time", ""), depart_from, depart_to):
@@ -472,6 +502,7 @@ def candidate_and_waitlist_report(
                 add_example("depart_time", {
                     "train_code": code, "start_time": ticket.get("start_time", ""),
                 })
+                note_decision(ticket, "removed", "depart_time")
                 continue
         if (arrive_from, arrive_to) != ("00:00", "23:59"):
             if not _within_window(ticket.get("arrive_time", ""), arrive_from, arrive_to):
@@ -479,6 +510,7 @@ def candidate_and_waitlist_report(
                 add_example("arrive_time", {
                     "train_code": code, "arrive_time": ticket.get("arrive_time", ""),
                 })
+                note_decision(ticket, "removed", "arrive_time")
                 continue
         if is_presale_ticket(ticket):
             raw_statuses = ticket.get("seat_status") or {}
@@ -498,6 +530,7 @@ def candidate_and_waitlist_report(
                     "from_code": str(ticket.get("from_code") or ""),
                     "to_code": str(ticket.get("to_code") or ""),
                 })
+                note_decision(ticket, "presale", "presale")
                 continue
         seat_counts = ticket.get("seats") or {}
         raw_statuses = ticket.get("seat_status") or {}
@@ -525,8 +558,16 @@ def candidate_and_waitlist_report(
                 "start_time": ticket.get("start_time", ""),
                 "button_text": str(ticket.get("button_text", "") or "").strip(),
             })
+            if waitlist_seats:
+                note_decision(ticket, "waitlist", "")
+            else:
+                note_decision(ticket, "removed", "not_bookable")
         elif not has_secret:
             removed["missing_secret"] += 1
+            if waitlist_seats:
+                note_decision(ticket, "waitlist", "")
+            else:
+                note_decision(ticket, "removed", "missing_secret")
         elif not matched_seats:
             removed["seat_or_inventory"] += 1
             add_example("seat_or_inventory", {
@@ -536,9 +577,14 @@ def candidate_and_waitlist_report(
                     for seat in seat_order
                 },
             })
+            if waitlist_seats:
+                note_decision(ticket, "waitlist", "")
+            else:
+                note_decision(ticket, "removed", "seat_or_inventory")
         else:
             for seat in matched_seats:
                 results.append((ticket, seat))
+            note_decision(ticket, "direct", "")
     report = {
         "total": len(tickets),
         "candidate_rows": len(results),
@@ -567,6 +613,7 @@ def candidate_and_waitlist_report(
         ],
         "presale": presale_results,
         "presale_count": len(presale_results),
+        "decisions": decisions,
     }
     return results, waitlist_results, report
 

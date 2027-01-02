@@ -40,9 +40,9 @@ from battle_report import build_battle_report, suggest_relaxations
 from close_confirm import ask_close_action
 from error_guidance import suggest_next_step
 import run_history
-from update_check import build_update_message, fetch_latest_version
+from update_check import build_update_message, fetch_latest_version, fetch_release_details
 from scenario_store import (
-    load_scenarios, make_scenario, save_scenarios, scenario_sale_datetime, scenario_sale_key,
+    load_scenarios_report, make_scenario, save_scenarios, scenario_sale_datetime, scenario_sale_key,
 )
 from tray_support import SystemTray
 from passenger_guard import find_startup_conflicts, find_conflicting_jobs
@@ -195,7 +195,14 @@ class App(UiBuildMixin, AccountMixin, PreviewMixin, tk.Tk):
         self._outcomes: list = []
         self._announced_order_runs: set = set()
         self._linked_stop_reasons: dict[str, str] = {}
-        self.scenarios: dict[str, dict] = load_scenarios()
+        self.scenarios, migrated_scenarios = load_scenarios_report()
+        self._scenarios_migrated_on_load = list(migrated_scenarios)
+        if migrated_scenarios:
+            try:
+                # 一次性写回迁移结果（带 snapshot_version），避免每次启动重复迁移。
+                save_scenarios(self.scenarios)
+            except OSError:
+                pass
         self._scenario_dialog = None
         self._scenario_loaded_for = ""
         self._schedule_logged: set = set()
@@ -206,6 +213,15 @@ class App(UiBuildMixin, AccountMixin, PreviewMixin, tk.Tk):
         self._tray_exit_requested = False
         self._restart_on_exit = False
         self._update_check_running = False
+        self._source_snapshot = None
+        self._source_change_notified = False
+        self._last_source_check = 0.0
+        if not getattr(sys, "frozen", False):
+            try:
+                import source_watch
+                self._source_snapshot = source_watch.snapshot_source_files(HERE)
+            except Exception:
+                self._source_snapshot = None
         self._remaining = 0
         self._qr_dialog: QrDialog | None = None
         self._account_dialog: AccountManagerDialog | None = None
@@ -258,6 +274,12 @@ class App(UiBuildMixin, AccountMixin, PreviewMixin, tk.Tk):
         self._pages: dict[str, tk.Frame] = {}
         self._current_page = ""
         self._log_buffer: list[str] = []
+        self._log_recent: list[str] = []
+        self._log_filter_keyword = ""
+        self._log_filter_category = "全部"
+        self.log_filter_var = tk.StringVar(value="")
+        self.log_filter_category_var = tk.StringVar(value="全部")
+        self.log_filter_count_var = tk.StringVar(value="")
         self._dock_summary_job = None
         self._time_hint_job = None
         self._station_hint_job = None
@@ -285,12 +307,15 @@ class App(UiBuildMixin, AccountMixin, PreviewMixin, tk.Tk):
             "presale_days": int(self.prefs["presale_days"]),
             "sale_lead_seconds": float(self.prefs["sale_lead_seconds"]),
             "sale_window_seconds": float(self.prefs["sale_window_seconds"]),
+            "post_window_fast_seconds": float(self.prefs.get("post_window_fast_seconds", 0.0) or 0.0),
+            "post_window_interval": float(self.prefs.get("post_window_interval", 2.0) or 2.0),
             "turbo_sale": bool(self.prefs.get("turbo_sale", False)),
             "sale_interval": float(self.prefs["sale_interval"]),
         }
         self._sale_dialog: SaleModeDialog | None = None
         self._build_ui()
         self._fit_initial_window()
+        self._announce_scenario_migration()
         self.after(120, self._drain_events)
         self.after(400, self.check_login)
         self.after(1000, self._schedule_tick)
@@ -690,8 +715,16 @@ class App(UiBuildMixin, AccountMixin, PreviewMixin, tk.Tk):
         self._append_log_lines([str(line)])
 
     def _append_log_lines(self, lines):
+        lines = [str(line) for line in (lines or []) if line is not None]
         if not lines:
             return
+        recent = getattr(self, "_log_recent", None)
+        if recent is None:
+            recent = []
+            self._log_recent = recent
+        recent.extend(lines)
+        if len(recent) > 2000:
+            del recent[:-2000]
         # 非当前日志页只缓存文本，不操作 Text 控件；切到日志页时再一次性刷新。
         if (getattr(self, "_current_page", "") != "log"
                 or "log" not in getattr(self, "_built_pages", set())):
@@ -705,8 +738,21 @@ class App(UiBuildMixin, AccountMixin, PreviewMixin, tk.Tk):
             return
         self._insert_log_lines(lines)
 
-    def _insert_log_lines(self, lines):
+    def _log_line_visible(self, line: str) -> bool:
+        import log_filters
+        return log_filters.line_matches(
+            line,
+            str(getattr(self, "_log_filter_keyword", "") or ""),
+            str(getattr(self, "_log_filter_category", "全部") or "全部"),
+        )
+
+    def _insert_log_lines(self, lines, *, apply_filter: bool = True):
         if not hasattr(self, "log_box"):
+            return
+        lines = [str(line) for line in (lines or []) if line is not None]
+        if apply_filter:
+            lines = [line for line in lines if self._log_line_visible(line)]
+        if not lines:
             return
 
         def tag_for(line):
@@ -732,6 +778,49 @@ class App(UiBuildMixin, AccountMixin, PreviewMixin, tk.Tk):
         except tk.TclError:
             pass
 
+    def _apply_log_filter(self):
+        keyword_var = getattr(self, "log_filter_var", None)
+        category_var = getattr(self, "log_filter_category_var", None)
+        self._log_filter_keyword = str(
+            keyword_var.get() if keyword_var is not None else ""
+        ).strip()
+        self._log_filter_category = str(
+            category_var.get() if category_var is not None else "全部"
+        ).strip() or "全部"
+        self._reload_log_view()
+
+    def _clear_log_filter(self):
+        keyword_var = getattr(self, "log_filter_var", None)
+        category_var = getattr(self, "log_filter_category_var", None)
+        try:
+            if keyword_var is not None:
+                keyword_var.set("")
+            if category_var is not None:
+                category_var.set("全部")
+        except tk.TclError:
+            pass
+        self._apply_log_filter()
+
+    def _reload_log_view(self):
+        """按当前过滤条件把最近日志（内存保留的 _log_recent）重新画到日志框。"""
+        if not hasattr(self, "log_box"):
+            return
+        lines = list(getattr(self, "_log_recent", []) or [])
+        visible = [line for line in lines if self._log_line_visible(line)]
+        try:
+            self.log_box.configure(state="normal")
+            self.log_box.delete("1.0", "end")
+            self.log_box.configure(state="disabled")
+        except tk.TclError:
+            return
+        self._insert_log_lines(lines, apply_filter=True)
+        count_var = getattr(self, "log_filter_count_var", None)
+        if count_var is not None:
+            try:
+                count_var.set("显示 %d / %d 行" % (min(len(visible), 1200), len(lines)))
+            except tk.TclError:
+                pass
+
     def _flush_log_buffer(self):
         buffer = getattr(self, "_log_buffer", None)
         if not buffer:
@@ -754,10 +843,12 @@ class App(UiBuildMixin, AccountMixin, PreviewMixin, tk.Tk):
             self._ensure_page("log")
         if not hasattr(self, "log_box"):
             return
+        clean_lines = [line.rstrip("\r\n") for line in lines]
+        self._log_recent = clean_lines[-1200:]
         self.log_box.configure(state="normal")
         self.log_box.delete("1.0", "end")
         self.log_box.configure(state="disabled")
-        self._insert_log_lines([line.rstrip("\r\n") for line in lines])
+        self._insert_log_lines(clean_lines)
         self.state_var.set("已从磁盘日志加载最近 %d 行（%s）" % (len(lines), path))
 
     def _open_log_file(self):
@@ -783,6 +874,12 @@ class App(UiBuildMixin, AccountMixin, PreviewMixin, tk.Tk):
         self.log_box.configure(state="normal")
         self.log_box.delete("1.0", "end")
         self.log_box.configure(state="disabled")
+        self._log_recent = []
+        self._log_buffer = []
+        try:
+            self.log_filter_count_var.set("")
+        except (AttributeError, tk.TclError):
+            pass
 
     def log(self, message: str, account: str = ""):
         self._log.info(message, extra={"account": account_prefix(account)})
@@ -929,6 +1026,8 @@ class App(UiBuildMixin, AccountMixin, PreviewMixin, tk.Tk):
             "presale_days": int(self.sale_cfg["presale_days"]),
             "sale_lead_seconds": float(self.sale_cfg["sale_lead_seconds"]),
             "sale_window_seconds": float(self.sale_cfg["sale_window_seconds"]),
+            "post_window_fast_seconds": float(self.sale_cfg.get("post_window_fast_seconds", 0.0) or 0.0),
+            "post_window_interval": float(self.sale_cfg.get("post_window_interval", 2.0) or 2.0),
             "turbo_sale": bool(self.sale_cfg.get("turbo_sale", False)),
             "sale_interval": float(self.sale_cfg["sale_interval"]),
         }
@@ -1131,6 +1230,21 @@ class App(UiBuildMixin, AccountMixin, PreviewMixin, tk.Tk):
 
     # ---------------- 场景方案库 / 预约启动 ----------------
 
+    def _announce_scenario_migration(self):
+        """启动时提示旧场景方案已按新默认迁移（极速开售关闭 / 3 秒间隔 / 30 秒窗口）。"""
+        names = list(self.__dict__.get("_scenarios_migrated_on_load") or [])
+        if not names:
+            return
+        listed = "、".join("「%s」" % name for name in names)
+        self.log(
+            "场景方案%s沿用旧版极速默认，已按新默认迁移（极速开售关闭、标准间隔 3 秒、冲刺窗口 30 秒）；"
+            "可再次编辑并重新保存。" % listed
+        )
+        try:
+            self.state_var.set("场景方案%s已按新默认迁移，可再次编辑" % listed)
+        except tk.TclError:
+            pass
+
     def open_scenario_library(self):
         dialog = self.__dict__.get("_scenario_dialog")
         if dialog is not None and dialog.winfo_exists():
@@ -1164,6 +1278,8 @@ class App(UiBuildMixin, AccountMixin, PreviewMixin, tk.Tk):
             "presale_days": presale_days,
             "sale_lead_seconds": float(snapshot.get("sale_lead_seconds", self.sale_cfg.get("sale_lead_seconds", 20)) or 20),
             "sale_window_seconds": float(snapshot.get("sale_window_seconds", self.sale_cfg.get("sale_window_seconds", 30)) or 30),
+            "post_window_fast_seconds": float(snapshot.get("post_window_fast_seconds", self.sale_cfg.get("post_window_fast_seconds", 0.0)) or 0.0),
+            "post_window_interval": float(snapshot.get("post_window_interval", self.sale_cfg.get("post_window_interval", 2.0)) or 2.0),
             "turbo_sale": bool(snapshot.get("turbo_sale", self.sale_cfg.get("turbo_sale", False))),
             "sale_interval": float(snapshot.get("sale_interval", self.sale_cfg.get("sale_interval", STANDARD_SALE_MIN_INTERVAL)) or STANDARD_SALE_MIN_INTERVAL),
         })
@@ -1227,16 +1343,22 @@ class App(UiBuildMixin, AccountMixin, PreviewMixin, tk.Tk):
         missing = self._apply_scenario_record(record)
         if notify:
             self.log("已载入场景方案「%s」到主界面" % name)
+            if record.get("snapshot_migrated"):
+                self.log(
+                    "方案「%s」已按新默认迁移（极速开售关闭、标准间隔 3 秒、冲刺窗口 30 秒），"
+                    "可再次编辑后重新保存。" % name
+                )
+            hint = "；该方案已按新默认迁移，可再次编辑" if record.get("snapshot_migrated") else ""
             if missing:
                 message = (
                     "方案「%s」已载入，但以下乘车人尚未出现在当前联系人列表：%s。"
                     "请先检查登录并读取联系人后再开始。" % (name, "、".join(missing))
                 )
                 self.log("方案「%s」缺少联系人：%s" % (name, "、".join(missing)))
-                self.state_var.set("已载入方案「%s」；部分乘车人尚未加载，请检查登录" % name)
+                self.state_var.set("已载入方案「%s」；部分乘车人尚未加载，请检查登录%s" % (name, hint))
                 messagebox.showwarning("部分乘车人尚未加载", message, parent=self)
             else:
-                self.state_var.set("已载入方案「%s」，可点击开始或等待预约自动启动" % name)
+                self.state_var.set("已载入方案「%s」，可点击开始或等待预约自动启动%s" % (name, hint))
         return True
 
     def _schedule_tick(self):
@@ -1249,12 +1371,61 @@ class App(UiBuildMixin, AccountMixin, PreviewMixin, tk.Tk):
                 self._log.exception("预约调度异常（已恢复调度）")
             except Exception:
                 pass
+        try:
+            self._check_source_updates()
+        except Exception:
+            pass
         finally:
             if not self.__dict__.get("_shutdown_done"):
                 try:
                     self._schedule_tick_id = self.after(1000, self._schedule_tick)
                 except tk.TclError:
                     self._schedule_tick_id = None
+
+    def _check_source_updates(self, *, now: float | None = None, force: bool = False) -> bool:
+        """检测源码是否在本进程运行期间被修改；变化时只在日志/状态栏/托盘提醒一次。"""
+        if getattr(self, "_source_change_notified", False):
+            return False
+        baseline = getattr(self, "_source_snapshot", None)
+        if not baseline:
+            return False
+        moment = time.monotonic() if now is None else float(now)
+        last = float(getattr(self, "_last_source_check", 0.0) or 0.0)
+        try:
+            import source_watch
+            interval = float(source_watch.SOURCE_CHECK_INTERVAL_SECONDS)
+        except Exception:
+            interval = 20.0
+        if not force and moment - last < interval:
+            return False
+        self._last_source_check = moment
+        try:
+            import source_watch
+            current = source_watch.snapshot_source_files(HERE)
+            changed = source_watch.changed_source_files(baseline, current)
+        except Exception:
+            return False
+        if not changed:
+            return False
+        self._source_change_notified = True
+        self.log(
+            "检测到源码已更新（%d 个文件）：请从托盘右键「退出并重启更新」后重启，新代码才会生效。"
+            % len(changed)
+        )
+        try:
+            self.state_var.set("检测到源码已更新，请从托盘右键「退出并重启更新」后生效")
+        except tk.TclError:
+            pass
+        tray = getattr(self, "_tray", None)
+        if tray is not None:
+            try:
+                tray.notify(
+                    "12306 选票助手",
+                    "检测到源码已更新，请重启后生效（托盘菜单：退出并重启更新）",
+                )
+            except Exception:
+                pass
+        return True
 
     def _schedule_log_once(self, key: str, message: str) -> None:
         logged = self.__dict__.get("_schedule_logged")
@@ -1328,7 +1499,13 @@ class App(UiBuildMixin, AccountMixin, PreviewMixin, tk.Tk):
             )
             if not ready:
                 self.state_var.set("预约待命：方案「%s」等待登录/联系人检查完成…" % name)
-                if not self._checking_login and not self._keepalive_running:
+                # 已确认登录失效的账号不再每秒自动重查：否则会不断刷「开始检查/登录态失效」
+                # 日志并重复发请求。等用户重新扫码登录（会触发 check_login）后再继续。
+                expired = any(
+                    self.account_status.get(account) == "失效"
+                    for account, _cookie in chosen
+                )
+                if not expired and not self._checking_login and not self._keepalive_running:
                     self.check_login()
                 continue
             mode = MODE_OBSERVE if record.get("auto_mode") == "observe" else MODE_SALE
@@ -1336,9 +1513,15 @@ class App(UiBuildMixin, AccountMixin, PreviewMixin, tk.Tk):
                 "预约启动：方案「%s」开售 %s，提前 %d 分钟自动开始%s"
                 % (name, sale_key, lead_minutes, "只读观测" if mode == MODE_OBSERVE else "开售抢票")
             )
-            self.start(mode)
+            self._skip_preflight_once = True
+            try:
+                self.start(mode)
+            finally:
+                self._skip_preflight_once = False
             if self._running and self._competition is not None:
                 record["last_triggered_sale_at"] = sale_key
+                record["last_triggered_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                self._active_scenario_name = name
                 save_scenarios(self.scenarios)
                 self._scenario_loaded_for = ""
                 self.log("预约启动完成：方案「%s」已进入运行状态" % name)
@@ -1452,6 +1635,11 @@ class App(UiBuildMixin, AccountMixin, PreviewMixin, tk.Tk):
                 info = fetch_latest_version(timeout=2.5)
             except Exception:
                 info = None
+            if isinstance(info, dict) and info.get("tag"):
+                try:
+                    info.update(fetch_release_details(info["tag"], timeout=2.5))
+                except Exception:
+                    pass
             self.events.put(("update_check_done", info))
 
         threading.Thread(target=worker, name="ticket-update-check", daemon=True).start()
@@ -1630,6 +1818,26 @@ class App(UiBuildMixin, AccountMixin, PreviewMixin, tk.Tk):
             self.state_var.set("未启动：检测到同行人购票冲突，已取消；请调整后再启动")
             self.log("用户因同行人购票冲突取消启动")
             return
+        if mode in (MODE_SALE, MODE_OBSERVE) and not self.__dict__.get("_skip_preflight_once", False):
+            try:
+                import preflight
+                from server_clock import get_last_clock_sync
+                checklist = preflight.build_preflight_checklist(
+                    chosen=[name for name, _cookie in chosen],
+                    account_status=self.account_status,
+                    jobs=jobs,
+                    sale_cfg=dict(self.sale_cfg),
+                    interval=interval,
+                    now=time.time(),
+                    last_sync=get_last_clock_sync(),
+                    skipped=list(skipped_problems or []),
+                )
+                if not preflight.confirm_preflight(self, checklist):
+                    self.state_var.set("未启动：已取消开抢前条件检查清单；请调整后重试")
+                    self.log("用户取消开抢前条件检查清单，未启动")
+                    return
+            except Exception as exc:
+                self.log("开抢前检查清单弹出失败（已跳过，不影响启动）：%s" % redact_text(str(exc)))
         self._save_preferences()
         policy_overrides = {}
         if mode in (MODE_SALE, MODE_OBSERVE):
@@ -1637,6 +1845,8 @@ class App(UiBuildMixin, AccountMixin, PreviewMixin, tk.Tk):
                 "sale_interval": float(self.sale_cfg["sale_interval"]),
                 "sale_lead_seconds": float(self.sale_cfg["sale_lead_seconds"]),
                 "sale_window_seconds": float(self.sale_cfg["sale_window_seconds"]),
+                "post_window_fast_seconds": float(self.sale_cfg.get("post_window_fast_seconds", 0.0) or 0.0),
+                "post_window_interval": float(self.sale_cfg.get("post_window_interval", 2.0) or 2.0),
                 "turbo_sale": bool(self.sale_cfg.get("turbo_sale", False)),
             }
         policy = replace(
@@ -2001,6 +2211,7 @@ class App(UiBuildMixin, AccountMixin, PreviewMixin, tk.Tk):
     def _finish_run(self):
         stop_requested = self._stop_requested
         outcomes = [outcome for _, outcome in self._outcomes]
+        self._record_scenario_run_result(outcomes)
         ordered = [
             (job, outcome) for job, outcome in self._outcomes
             if outcome.kind == OUTCOME_ORDERED
@@ -2088,6 +2299,49 @@ class App(UiBuildMixin, AccountMixin, PreviewMixin, tk.Tk):
             pass
         if self._close_when_done:
             self._shutdown()
+
+    def _record_scenario_run_result(self, outcomes):
+        """预约方案自动触发的一轮结束后，把结果摘要写回方案记录（上次触发结果/时间）。"""
+        name = str(self.__dict__.pop("_active_scenario_name", "") or "")
+        record = self.scenarios.get(name) if name else None
+        if not isinstance(record, dict):
+            return
+        kinds = [getattr(outcome, "kind", "") for outcome in (outcomes or [])]
+        if OUTCOME_ORDERED in kinds:
+            result = "已下单"
+            message = "；".join(
+                "账号 %s：%s" % (
+                    getattr(job, "account_name", ""),
+                    ", ".join(getattr(outcome, "order_ids", ()) or ()),
+                )
+                for job, outcome in self._outcomes
+                if getattr(outcome, "kind", "") == OUTCOME_ORDERED
+            )
+        elif OUTCOME_UNCERTAIN in kinds:
+            result = "待核对"
+            message = "订单结果待核对，请到 12306 核对未完成订单"
+        elif OUTCOME_AUTH in kinds:
+            result = "登录失效"
+            message = "有账号登录失效，请重新扫码登录"
+        elif kinds and any(kind == OUTCOME_STOPPED for kind in kinds):
+            result = "已停止" if len(set(kinds)) == 1 else "未成功"
+            message = "本轮已停止"
+        elif OUTCOME_EXHAUSTED in kinds:
+            result = "未成功"
+            message = "达到监控次数上限"
+        elif kinds and all(kind == OUTCOME_ERROR for kind in kinds):
+            result = "异常"
+            message = "任务异常结束，请查看运行日志"
+        else:
+            result = "未成功"
+            message = "本轮结束，未下单"
+        record["last_result_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        record["last_result_outcome"] = result
+        record["last_result_message"] = message[:200]
+        try:
+            save_scenarios(self.scenarios)
+        except OSError:
+            pass
 
     def stop(self):
         if self._previewing and not self._running:

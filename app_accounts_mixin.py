@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime
 import re
 import threading
+import time
 import tkinter as tk
 import webbrowser
 from tkinter import messagebox, simpledialog, ttk
@@ -28,6 +29,8 @@ from ui_kit import (
     AMBER_DARK, AMBER_SOFT, BORDER, GREEN_DARK, GREEN_SOFT, MUTED, PRIMARY_DARK,
     PRIMARY_SOFT, RED_DARK, RED_SOFT, ROW_BG, SURFACE, TEXT, TEXT_SECONDARY,
 )
+
+KEEPALIVE_OK_LOG_INTERVAL_SECONDS = 6 * 3600
 
 
 class AccountMixin:
@@ -390,22 +393,39 @@ class AccountMixin:
                     actions, text="绑定当前行程", style="SmallAccent.TButton",
                     command=lambda account=name: self.bind_current_target(account),
                 ).pack(side="left")
+            # 已保存账号的快捷扫码入口：直接用该账号的本地名称进入扫码流程，不再弹输入框重输账号名
+            # （失效账号显示为「重新登录」）。与「绑定当前行程」等按钮放在同一个 actions 行里，
+            # 避免一个在 top_line 顶部、一个在右侧 actions 居中导致的高低不齐。
+            ttk.Button(
+                actions,
+                text="重新登录" if status == "失效" else "扫码登录",
+                style="SmallAccent.TButton" if status == "失效" else "Small.TButton",
+                command=lambda account=name: self.open_qr_dialog(account),
+            ).pack(side="left", padx=(4, 0))
 
-    def open_qr_dialog(self):
+    def open_qr_dialog(self, account_name: str | None = None):
+        """打开扫码登录窗口。
+
+        传入 ``account_name``（已保存账号的快捷「扫码登录 / 重新登录」按钮）时直接沿用
+        该账号的本地名称，不再弹输入框；不传时走「新增账号」流程，仍要求输入账号名。
+        """
         if self._is_busy():
             messagebox.showinfo("提示", "请先等待当前任务、预览或登录检查结束", parent=self)
             return
         if self._qr_dialog is not None and self._qr_dialog.winfo_exists():
             self._qr_dialog.lift()
             return
-        default = "账号%d" % (len(self.accounts) + 1)
-        name = simpledialog.askstring(
-            "扫码登录", "给这个本地账号起个名字\n（每个 12306 账号只能绑定一个本地账号）",
-            initialvalue=default, parent=self,
-        )
-        if not name or not name.strip():
-            return
-        clean = safe_account_name(name.strip())
+        if account_name and str(account_name).strip():
+            clean = safe_account_name(str(account_name).strip())
+        else:
+            default = "账号%d" % (len(self.accounts) + 1)
+            name = simpledialog.askstring(
+                "扫码登录", "给这个本地账号起个名字\n（每个 12306 账号只能绑定一个本地账号）",
+                initialvalue=default, parent=self,
+            )
+            if not name or not name.strip():
+                return
+            clean = safe_account_name(name.strip())
         self.log("打开扫码登录窗口：%s" % clean)
         self._qr_dialog = QrDialog(self, clean)
 
@@ -685,9 +705,6 @@ class AccountMixin:
                     ok += 1
                 if changed:
                     refreshed += 1
-                    self.log("登录票据已自动刷新并保存", account=name)
-                elif not logged:
-                    self.log("登录保活发现登录态失效，请扫码登录覆盖 Cookie", account=name)
         finally:
             if task is not None:
                 task.finish()
@@ -704,9 +721,14 @@ class AccountMixin:
         self._cancel_watchdog("_keepalive_watchdog")
         self._keepalive_task = None
         statuses, ok, total, refreshed = payload[:4]
+        previous = dict(self.account_status)
         newly_invalid = [
             name for name, status in statuses.items()
-            if status == "失效" and self.account_status.get(name) != "失效"
+            if status == "失效" and previous.get(name) != "失效"
+        ]
+        recovered = [
+            name for name, status in statuses.items()
+            if status == "有效" and previous.get(name) == "失效"
         ]
         if refreshed:
             # 重新读取磁盘，让内存里的 account_cookies 立即用上刚保存的新票据。
@@ -714,12 +736,26 @@ class AccountMixin:
         self.account_status.update(statuses)
         self._render_accounts()
         self.login_var.set("登录态：%d/%d 个账号有效（已保活）" % (ok, total))
-        if refreshed:
+        if newly_invalid:
+            # 登录失效只在状态变为失效时提醒一次；之后每 15 分钟的保活静默执行，
+            # 等用户重新登录或登录态恢复有效时再记录，避免日志反复刷同一条提示。
             self.log(
-                "登录保活完成：%d/%d 有效，%d 个账号票据已刷新并保存" % (ok, total, refreshed)
+                "登录保活发现登录态失效：%s；请扫码登录覆盖 Cookie（恢复前不再重复提示）"
+                % "、".join(newly_invalid)
             )
-        elif ok < total:
-            self.log("登录保活：%d/%d 有效；失效账号请重新扫码登录" % (ok, total))
+        elif recovered:
+            self.log("登录保活：%s 登录态已恢复有效" % "、".join(recovered))
+        elif total > 0 and ok >= total:
+            # 健康路径（含每 15 分钟自动刷新票据）静默执行，避免每轮两行"一切正常"刷屏；
+            # 每 6 小时最多汇总一条正常日志，证明保活仍在工作。
+            moment = time.time()
+            last_ok_log = float(getattr(self, "_keepalive_ok_logged_at", 0.0) or 0.0)
+            if moment - last_ok_log >= KEEPALIVE_OK_LOG_INTERVAL_SECONDS:
+                self._keepalive_ok_logged_at = moment
+                self.log(
+                    "登录保活正常：%d/%d 个账号有效（健康状态每 6 小时汇总一次；失效/恢复/失败时单独提示）"
+                    % (ok, total)
+                )
         if newly_invalid:
             try:
                 self.notifier.send(

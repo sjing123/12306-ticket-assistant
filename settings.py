@@ -7,9 +7,11 @@ import os
 import tempfile
 from dataclasses import dataclass, replace
 from typing import Optional
+from urllib.parse import urlsplit
 
 import yaml
 
+from credentials import protect_cookie_text, unprotect_cookie_text
 from domain import (
     AccountConfig, NotifyConfig, RuntimePolicy, SEAT_CODE, TripTarget,
     STANDARD_SALE_MIN_INTERVAL, SUCCESS_STOP_POLICIES, TRAIN_SORT_CODES,
@@ -86,19 +88,66 @@ def _clock_text(value, path: str) -> str:
     return "%02d:%02d" % (hour, minute)
 
 
+def _decrypt_notify_secret(value: str) -> str:
+    """通知渠道密钥在磁盘上用 DPAPI（dpapi:v1:）保存；旧明文值继续兼容读取。"""
+    text = str(value or "").strip()
+    if not text.startswith("dpapi:v1:"):
+        return text
+    try:
+        return unprotect_cookie_text(text)
+    except Exception as exc:
+        raise ConfigError("通知配置中的密钥无法解密（换用户/换机器后需重新填写通知配置）") from exc
+
+
+def _validate_notify_url(value: str, path: str) -> str:
+    if not value:
+        return ""
+    parsed = urlsplit(value)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ConfigError("%s 需要是 http(s) 地址" % path)
+    if parsed.scheme != "https":
+        host = (parsed.hostname or "").lower()
+        if host not in ("localhost", "127.0.0.1", "::1"):
+            raise ConfigError("%s 仅支持 https:// 地址（本机调试可用 localhost）" % path)
+    return value
+
+
 def parse_notify(raw) -> NotifyConfig:
     raw = raw or {}
     raw = _mapping(raw, "runtime.notify")
-    _check_unknown(raw, {"wecom_webhook", "serverchan_key", "bark_url"}, "runtime.notify")
-    wecom = _text(raw.get("wecom_webhook", ""), "runtime.notify.wecom_webhook", allow_empty=True)
-    key = _text(raw.get("serverchan_key", ""), "runtime.notify.serverchan_key", allow_empty=True)
-    bark = _text(raw.get("bark_url", ""), "runtime.notify.bark_url", allow_empty=True)
-    for value, name in ((wecom, "wecom_webhook"), (bark, "bark_url")):
-        if value and not value.lower().startswith(("https://", "http://")):
-            raise ConfigError("runtime.notify.%s 需要是 http(s) 地址" % name)
+    _check_unknown(
+        raw,
+        {"wecom_webhook", "serverchan_key", "bark_url",
+         "feishu_webhook", "dingtalk_webhook", "custom_webhook"},
+        "runtime.notify",
+    )
+    wecom = _decrypt_notify_secret(
+        _text(raw.get("wecom_webhook", ""), "runtime.notify.wecom_webhook", allow_empty=True)
+    )
+    key = _decrypt_notify_secret(
+        _text(raw.get("serverchan_key", ""), "runtime.notify.serverchan_key", allow_empty=True)
+    )
+    bark = _decrypt_notify_secret(
+        _text(raw.get("bark_url", ""), "runtime.notify.bark_url", allow_empty=True)
+    )
+    feishu = _decrypt_notify_secret(
+        _text(raw.get("feishu_webhook", ""), "runtime.notify.feishu_webhook", allow_empty=True)
+    )
+    dingtalk = _decrypt_notify_secret(
+        _text(raw.get("dingtalk_webhook", ""), "runtime.notify.dingtalk_webhook", allow_empty=True)
+    )
+    custom = _decrypt_notify_secret(
+        _text(raw.get("custom_webhook", ""), "runtime.notify.custom_webhook", allow_empty=True)
+    )
+    for value, name in (
+        (wecom, "wecom_webhook"), (bark, "bark_url"),
+        (feishu, "feishu_webhook"), (dingtalk, "dingtalk_webhook"), (custom, "custom_webhook"),
+    ):
+        if value:
+            _validate_notify_url(value, "runtime.notify.%s" % name)
     if key and any(ch.isspace() for ch in key):
         raise ConfigError("runtime.notify.serverchan_key 不应包含空白字符")
-    return NotifyConfig(wecom, key, bark)
+    return NotifyConfig(wecom, key, bark, feishu, dingtalk, custom)
 
 
 def parse_runtime(raw) -> tuple[RuntimePolicy, NotifyConfig]:
@@ -108,6 +157,7 @@ def parse_runtime(raw) -> tuple[RuntimePolicy, NotifyConfig]:
         "poll_interval", "jitter", "notify", "transaction_gap",
         "order_deadline", "order_wait_timeout", "max_backoff",
         "sale_interval", "sale_lead_seconds", "sale_window_seconds",
+        "post_window_fast_seconds", "post_window_interval",
         "success_policy", "max_orders", "turbo_sale", "turbo_transaction_gap",
     }
     _check_unknown(raw, allowed, "runtime")
@@ -134,6 +184,14 @@ def parse_runtime(raw) -> tuple[RuntimePolicy, NotifyConfig]:
     )
     sale_lead = _number(raw.get("sale_lead_seconds", 20.0), "runtime.sale_lead_seconds", minimum=0.0, maximum=600.0)
     sale_window = _number(raw.get("sale_window_seconds", 30.0), "runtime.sale_window_seconds", minimum=10.0, maximum=1800.0)
+    post_window_fast_seconds = _number(
+        raw.get("post_window_fast_seconds", 0.0), "runtime.post_window_fast_seconds",
+        minimum=0.0, maximum=600.0,
+    )
+    post_window_interval = _number(
+        raw.get("post_window_interval", 2.0), "runtime.post_window_interval",
+        minimum=0.5, maximum=30.0,
+    )
     success_policy = _text(raw.get("success_policy", "group"), "runtime.success_policy")
     if success_policy not in SUCCESS_STOP_POLICIES:
         raise ConfigError("runtime.success_policy 只允许 group / all / none")
@@ -145,7 +203,10 @@ def parse_runtime(raw) -> tuple[RuntimePolicy, NotifyConfig]:
         poll_interval=interval, jitter=jitter, transaction_gap=gap,
         order_deadline=deadline, order_wait_timeout=wait, max_backoff=max_backoff,
         sale_interval=sale_interval, sale_lead_seconds=sale_lead,
-        sale_window_seconds=sale_window, success_policy=success_policy,
+        sale_window_seconds=sale_window,
+        post_window_fast_seconds=post_window_fast_seconds,
+        post_window_interval=post_window_interval,
+        success_policy=success_policy,
         max_orders=max_orders, turbo_sale=turbo_sale,
         turbo_transaction_gap=turbo_transaction_gap,
     )
@@ -362,9 +423,13 @@ def save_notify_config(path: str, notify: NotifyConfig) -> str:
         runtime = {}
         raw["runtime"] = runtime
     runtime["notify"] = {
-        "wecom_webhook": str(notify.wecom_webhook or ""),
-        "serverchan_key": str(notify.serverchan_key or ""),
-        "bark_url": str(notify.bark_url or ""),
+        # 与账号 Cookie 同级保护：Windows 上用当前用户 DPAPI 加密，不把 webhook/密钥明文落盘。
+        "wecom_webhook": protect_cookie_text(str(notify.wecom_webhook or "")),
+        "serverchan_key": protect_cookie_text(str(notify.serverchan_key or "")),
+        "bark_url": protect_cookie_text(str(notify.bark_url or "")),
+        "feishu_webhook": protect_cookie_text(str(getattr(notify, "feishu_webhook", "") or "")),
+        "dingtalk_webhook": protect_cookie_text(str(getattr(notify, "dingtalk_webhook", "") or "")),
+        "custom_webhook": protect_cookie_text(str(getattr(notify, "custom_webhook", "") or "")),
     }
     directory = os.path.dirname(os.path.abspath(path))
     os.makedirs(directory, exist_ok=True)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import datetime
 import tkinter as tk
-from tkinter import scrolledtext, ttk
+from tkinter import messagebox, scrolledtext, ttk
 
 from app_preferences import SUCCESS_POLICY_LABELS, TOLERANCE_LABELS, TOLERANCE_OPTIONS
 from domain import (
@@ -816,6 +816,31 @@ class UiBuildMixin:
         self.contact_canvas.bind("<Enter>", lambda event: self.contact_canvas.bind_all("<MouseWheel>", self._contact_wheel))
         self.contact_canvas.bind("<Leave>", lambda event: self.contact_canvas.unbind_all("<MouseWheel>"))
 
+    def open_run_stats(self):
+        """个人版运行统计面板（公开版强制关闭遥测，不提供此入口）。"""
+        dialog = self.__dict__.get("_run_stats_dialog")
+        if dialog is not None and dialog.winfo_exists():
+            dialog.lift()
+            dialog.focus_set()
+            return
+        from run_stats_dialog import RunStatsDialog
+        self._run_stats_dialog = RunStatsDialog(self)
+
+    def export_diagnostic_bundle(self):
+        """一键导出脱敏诊断包（zip）到桌面；不含 Cookie/通知密钥，订单号与本机用户路径已打码。"""
+        try:
+            import diagnostics
+            path = diagnostics.build_diagnostic_bundle()
+        except Exception as exc:
+            messagebox.showerror("导出失败", "导出诊断包失败：%s" % exc, parent=self)
+            return
+        self.log("已导出脱敏诊断包：%s" % path)
+        messagebox.showinfo(
+            "导出完成",
+            "已导出脱敏诊断包（不含 Cookie/通知密钥，订单号已打码，可直接发给他人排障）：\n%s" % path,
+            parent=self,
+        )
+
     def _build_log_tab(self):
         card = Card(self.tab_log, padding=(18, 14))
         card.pack(fill="both", expand=True)
@@ -846,6 +871,37 @@ class UiBuildMixin:
         ttk.Button(
             header, text="复制日志", command=self._copy_logs, style="SmallAccent.TButton",
         ).pack(side="right")
+        if not IS_PUBLIC:
+            ttk.Button(
+                header, text="运行统计", command=self.open_run_stats, style="Small.TButton",
+            ).pack(side="right", padx=(0, 6))
+        ttk.Button(
+            header, text="导出诊断包", command=self.export_diagnostic_bundle, style="Small.TButton",
+        ).pack(side="right", padx=(6, 0))
+        import log_filters
+        filter_row = tk.Frame(card.body, bg=SURFACE)
+        filter_row.pack(fill="x", pady=(0, 6))
+        tk.Label(
+            filter_row, text="过滤日志：", bg=SURFACE, fg=TEXT_SECONDARY,
+            font=("Microsoft YaHei UI", 9, "bold"),
+        ).pack(side="left")
+        filter_entry = ttk.Entry(filter_row, textvariable=self.log_filter_var, width=28)
+        filter_entry.pack(side="left", padx=(4, 8))
+        filter_entry.bind("<Return>", lambda _event: self._apply_log_filter())
+        ttk.Combobox(
+            filter_row, textvariable=self.log_filter_category_var,
+            values=list(log_filters.CATEGORIES), state="readonly", width=12,
+        ).pack(side="left", padx=(0, 8))
+        ttk.Button(
+            filter_row, text="应用过滤", command=self._apply_log_filter, style="SmallAccent.TButton",
+        ).pack(side="left")
+        ttk.Button(
+            filter_row, text="清除过滤", command=self._clear_log_filter, style="Small.TButton",
+        ).pack(side="left", padx=(6, 0))
+        tk.Label(
+            filter_row, textvariable=self.log_filter_count_var, bg=SURFACE, fg=MUTED,
+            font=("Microsoft YaHei UI", 8), anchor="w",
+        ).pack(side="left", padx=(10, 0))
         self.log_box = scrolledtext.ScrolledText(
             card.body, height=18, state="disabled", font=("Consolas", 9),
             wrap="word", relief="flat", bd=0, bg="#0F172A", fg="#CBD5E1",

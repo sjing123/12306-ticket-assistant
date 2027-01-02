@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import tkinter as tk
-from tkinter import ttk
+from tkinter import messagebox, ttk
 
+from candidate_checkup import REASON_LABELS
 from candidate_plan import build_candidate_plan, summarize_plan
 from ui_kit import (
     AMBER_DARK, AMBER_SOFT, BG, Card, DialogHeader, GREEN_DARK, GREEN_SOFT,
@@ -57,6 +58,8 @@ class CandidatePlanDialog(tk.Toplevel):
         ).pack(side="left", padx=(10, 0), fill="x", expand=True)
         self.matrix_frame = tk.Frame(body, bg=SURFACE)
         self.matrix_frame.pack(fill="x", pady=(0, 8))
+        self.suggestions_frame = tk.Frame(body, bg=SURFACE)
+        self.suggestions_frame.pack(fill="x")
 
         issue_box = tk.Frame(body, bg=SURFACE)
         issue_box.pack(fill="x")
@@ -80,8 +83,9 @@ class CandidatePlanDialog(tk.Toplevel):
                 font=("Microsoft YaHei UI", 9),
             ).pack(fill="x", padx=8, pady=5)
 
+        self.list_title_var = tk.StringVar(value="优先尝试的候选（站对优先级 → 席别优先级）")
         tk.Label(
-            body, text="优先尝试的候选（站对优先级 → 席别优先级）",
+            body, textvariable=self.list_title_var,
             bg=SURFACE, fg=TEXT, anchor="w", font=("Microsoft YaHei UI", 10, "bold"),
         ).pack(fill="x", pady=(10, 4))
         text_frame = tk.Frame(body, bg=SURFACE)
@@ -100,6 +104,8 @@ class CandidatePlanDialog(tk.Toplevel):
         if len(self.plan.combos) > 200:
             lines.append("……其余 %d 个组合未逐行显示（共 %d 个）" % (len(self.plan.combos) - 200, len(self.plan.combos)))
         box.insert("1.0", "\n".join(lines) or "（没有可用组合）")
+        self.combos_box = box
+        self._plan_lines = lines or ["（没有可用组合）"]
         box.configure(state="disabled")
         actions = tk.Frame(body, bg=SURFACE)
         actions.pack(fill="x", pady=(10, 0))
@@ -125,8 +131,11 @@ class CandidatePlanDialog(tk.Toplevel):
             self.readonly_var.set("只读查询体检失败：" + str(error))
             return
         removed = result.get("removed") or {}
-        parts = ["%s %d" % (k, int(v)) for k, v in removed.items() if int(v or 0)]
-        self.readonly_var.set(
+        parts = [
+            "%s %d" % (REASON_LABELS.get(k, k), int(v))
+            for k, v in removed.items() if int(v or 0)
+        ]
+        summary = (
             "只读查询：%d 个站对；12306 返回去重车次 %d；可购 %d；可候补 %d；未起售 %d%s；被条件排除 %s"
             % (
                 int(result.get("route_requests", 0) or 0),
@@ -141,11 +150,184 @@ class CandidatePlanDialog(tk.Toplevel):
                 "、".join(parts) if parts else "无",
             )
         )
+        conclusion = self._conclusion_text(result)
+        if conclusion:
+            summary += "\n" + conclusion
+        self.readonly_var.set(summary)
         try:
             self._render_matrix(result)
         except Exception:
             # 展示失败不影响关闭窗口；查询结果状态仍保留在上方文本里。
             pass
+        try:
+            self._render_detail(result)
+        except Exception:
+            pass
+
+    def _conclusion_text(self, result) -> str:
+        rows = result.get("train_rows") or []
+        direct_rows = [row for row in rows if row.get("outcome") == "direct"]
+        if direct_rows:
+            show = []
+            for row in direct_rows[:3]:
+                bought = [
+                    seat for seat, text in (row.get("seats") or {}).items()
+                    if str(text).startswith("可购")
+                ]
+                show.append("%s %s→%s %s" % (
+                    row.get("train_code", ""), row.get("start_time", ""),
+                    row.get("arrive_time", ""), "、".join(bought),
+                ))
+            more = " 等 %d 趟" % len(direct_rows) if len(direct_rows) > 3 else ""
+            return "结论：现在可购 —— " + "；".join(show) + more
+        if int(result.get("waitlist_matches") or 0):
+            return "结论：当前没有直接可购票；%d 个候补候选可排（需在 12306 手动提交候补）。" % int(
+                result.get("waitlist_matches") or 0
+            )
+        if int(result.get("presale_count") or 0):
+            return "结论：当前没有可购/候补票；%d 趟车未起售（起售时间见下方明细）。" % int(
+                result.get("presale_count") or 0
+            )
+        removed = {k: int(v or 0) for k, v in (result.get("removed") or {}).items()}
+        ranked = sorted([(v, k) for k, v in removed.items() if v], reverse=True)
+        if ranked:
+            top_value, top_key = ranked[0]
+            return (
+                "结论：当前条件下没有可购/候补/未起售票；主要被「%s」排除（%d 项）——见下方可调整项。"
+                % (REASON_LABELS.get(top_key, top_key), top_value)
+            )
+        return "结论：当前条件下没有匹配到任何可购/候补/未起售票。"
+
+    def _render_detail(self, result):
+        rows = result.get("train_rows") or []
+        suggestions = result.get("suggestions") or []
+        if not rows and not suggestions:
+            return
+        box = getattr(self, "combos_box", None)
+        if box is None:
+            return
+        seats = list(getattr(self.target, "seats", ()) or ())
+        lines = ["只读查询车次明细（本次实时快照；仅列当前行程站对实际返回的车次）"]
+        if rows:
+            lines.append("车次 | 时间 | 历时 | %s | 结论" % " | ".join(seats))
+            for row in rows[:40]:
+                cells = [
+                    str((row.get("seats") or {}).get(seat, "—")) for seat in seats
+                ]
+                lines.append("%s | %s→%s | %s | %s | %s" % (
+                    row.get("train_code", ""),
+                    row.get("start_time", ""), row.get("arrive_time", ""),
+                    row.get("duration", "") or "-",
+                    " | ".join(cells),
+                    row.get("verdict", ""),
+                ))
+            if len(rows) > 40:
+                lines.append("……其余 %d 趟未逐行显示" % (len(rows) - 40))
+        if suggestions:
+            lines.append("")
+            lines.append("可调整项（按被条件排除的数量给出建议）：")
+            for item in suggestions:
+                lines.append("· " + str(item))
+        plan_text = "\n".join(getattr(self, "_plan_lines", []) or [])
+        text = (
+            "\n".join(lines)
+            + "\n\n—— 优先尝试的候选（站对优先级 → 席别优先级）——\n"
+            + plan_text
+        )
+        try:
+            box.configure(state="normal")
+            box.delete("1.0", "end")
+            box.insert("1.0", text)
+            box.configure(state="disabled")
+            self.list_title_var.set("只读查询车次明细与优先候选（可滚动查看）")
+        except tk.TclError:
+            pass
+        self._render_suggestion_actions(result.get("suggestion_actions") or [])
+
+    def _render_suggestion_actions(self, actions):
+        """在体检建议后渲染「一键应用并重查」按钮（只改界面当前条件，不自动保存偏好/场景）。"""
+        frame = getattr(self, "suggestions_frame", None)
+        if frame is None:
+            return
+        for child in frame.winfo_children():
+            child.destroy()
+        valid = [
+            action for action in (actions or [])
+            if isinstance(action, dict) and action.get("kind") and action.get("label")
+        ]
+        if not valid:
+            return
+        try:
+            tk.Label(
+                frame, text="按建议调整并重新体检：", bg=SURFACE, fg=TEXT_SECONDARY,
+                font=("Microsoft YaHei UI", 8, "bold"),
+            ).pack(side="left", pady=(0, 4))
+            for action in valid:
+                ttk.Button(
+                    frame, text=str(action["label"]), style="SmallAccent.TButton",
+                    command=lambda item=dict(action): self._apply_suggestion(item),
+                ).pack(side="left", padx=(6, 0), pady=(0, 4))
+        except tk.TclError:
+            pass
+
+    def _apply_suggestion(self, action):
+        """按体检建议调整当前行程条件（及主界面相应控件），并立即重新发起只读体检。"""
+        kind = str((action or {}).get("kind") or "")
+        app = self.app
+        try:
+            from dataclasses import replace
+            from domain import TRAIN_TYPE_CODES
+
+            if kind == "clear_trains":
+                target = replace(self.target, trains=())
+                var = getattr(app, "trains_var", None)
+                if var is not None:
+                    var.set("")
+                note = "已清空优先车次"
+            elif kind == "enable_all_types":
+                target = replace(self.target, train_types=tuple(TRAIN_TYPE_CODES))
+                type_vars = getattr(app, "train_type_vars", None) or {}
+                for code in TRAIN_TYPE_CODES:
+                    var = type_vars.get(code)
+                    if var is not None:
+                        var.set(True)
+                note = "已勾选全部车次类型"
+            elif kind == "clear_depart":
+                target = replace(self.target, depart_from="00:00", depart_to="23:59")
+                mode_var = getattr(app, "time_mode_var", None)
+                if mode_var is not None and mode_var.get() == "exact":
+                    var = getattr(app, "depart_enabled_var", None)
+                    if var is not None:
+                        var.set(False)
+                else:
+                    for attr, value in (("depart_from_var", "00:00"), ("depart_to_var", "23:59")):
+                        var = getattr(app, attr, None)
+                        if var is not None:
+                            var.set(value)
+                note = "已取消出发时间限制"
+            elif kind == "clear_arrive":
+                target = replace(self.target, arrive_from="00:00", arrive_to="23:59")
+                mode_var = getattr(app, "time_mode_var", None)
+                if mode_var is not None and mode_var.get() == "exact":
+                    var = getattr(app, "arrive_enabled_var", None)
+                    if var is not None:
+                        var.set(False)
+                else:
+                    for attr, value in (("arrive_from_var", "00:00"), ("arrive_to_var", "23:59")):
+                        var = getattr(app, attr, None)
+                        if var is not None:
+                            var.set(value)
+                note = "已取消到达时间限制"
+            else:
+                return
+            self.target = target
+        except Exception as exc:
+            messagebox.showwarning("调整失败", "应用体检建议失败：%s" % exc, parent=self)
+            return
+        log = getattr(app, "log", None)
+        if callable(log):
+            log("已按体检建议调整条件：%s，并重新体检" % note)
+        app.start_candidate_checkup(self)
 
     def _render_matrix(self, result):
         for child in self.matrix_frame.winfo_children():
@@ -156,7 +338,8 @@ class CandidatePlanDialog(tk.Toplevel):
         if not matrix or not seats:
             return
         tk.Label(
-            self.matrix_frame, text="只读查询结果矩阵（行=站对，列=席别）",
+            self.matrix_frame,
+            text="只读查询结果矩阵（行=站对，列=席别；单元格=具体车次/余票/候补/未起售）",
             bg=SURFACE, fg=TEXT, anchor="w", font=("Microsoft YaHei UI", 9, "bold"),
         ).grid(row=0, column=0, sticky="w", pady=(0, 3))
         for col, seat in enumerate(seats, 1):
@@ -173,21 +356,34 @@ class CandidatePlanDialog(tk.Toplevel):
             "无票": (RED_SOFT, RED_DARK),
             "无匹配车次": ("#F1F5F9", MUTED),
         }
+
+        def cell_colors(status):
+            text = str(status)
+            if text.startswith("可购"):
+                return colors["可购"]
+            if text.startswith("候补"):
+                return colors["候补"]
+            if text.startswith("未起售"):
+                return ("#EAF2FF", PRIMARY_DARK)
+            if text.startswith("无票"):
+                return colors["无票"]
+            return colors["无匹配车次"]
+
         for row_index, row in enumerate(matrix, 1):
             tk.Label(
-                self.matrix_frame, text="%s（%d 趟）" % (row["route"], row.get("train_count", 0)),
+                self.matrix_frame,
+                text="%s（返回 %d 趟 / 命中 %d 趟）" % (
+                    row["route"], row.get("train_count", 0), row.get("matched_count", 0),
+                ),
                 bg=SURFACE, fg=TEXT, anchor="w", padx=4, pady=3,
                 font=("Microsoft YaHei UI", 8),
             ).grid(row=row_index, column=0, sticky="w")
             for col, seat in enumerate(seats, 1):
                 status = (row.get("seats") or {}).get(seat, "—")
-                if status.startswith("未起售"):
-                    bg, fg = ("#EAF2FF", PRIMARY_DARK)
-                else:
-                    bg, fg = colors.get(status, ("#F1F5F9", TEXT_SECONDARY))
+                bg, fg = cell_colors(status)
                 tk.Label(
                     self.matrix_frame, text=status, bg=bg, fg=fg, padx=6, pady=3,
-                    font=("Microsoft YaHei UI", 8, "bold"),
+                    font=("Microsoft YaHei UI", 8, "bold"), wraplength=150, justify="left",
                 ).grid(row=row_index, column=col, sticky="ew", padx=1, pady=1)
         presale = result.get("presale") or []
         if presale:

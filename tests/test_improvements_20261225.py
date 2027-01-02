@@ -125,6 +125,31 @@ class UpdateCheckTest(unittest.TestCase):
         self.assertEqual(info["source"], "github_api")
         self.assertIn("contents/VERSION?ref=main", get_json.call_args.args[0])
 
+    def test_release_details_summary_and_sha256_in_update_message(self):
+        from unittest.mock import patch
+        import update_check as uc
+        digest = "a" * 64
+        api = {
+            "body": "修复若干问题\n下载后请核对 SHA-256。",
+            "published_at": "2026-12-31T00:00:00Z",
+            "assets": [{
+                "name": "12306-ticket-assistant-v1.7.0-portable.zip",
+                "size": 100,
+                "digest": "sha256:" + digest,
+            }],
+        }
+        with patch.object(uc, "_get_json", return_value=api) as get_json:
+            details = uc.fetch_release_details("v1.7.0", timeout=2.0)
+        self.assertIn("修复若干问题", details["release_summary"])
+        self.assertEqual(details["assets"][0]["sha256"], digest)
+        self.assertIn("releases/tags/v1.7.0", get_json.call_args.args[0])
+        info = {"tag": "v1.7.0", "url": "https://github.com/x", **details}
+        msg = uc.build_update_message(info, "1.6.0", is_public=True)
+        self.assertIn("更新摘要", msg)
+        self.assertIn("SHA-256", msg)
+        self.assertIn(digest, msg)
+        self.assertIn("portable.zip", msg)
+
 
 class ProfileAndPresaleTest(unittest.TestCase):
     def test_default_presale_keepalive_depends_on_profile(self):
